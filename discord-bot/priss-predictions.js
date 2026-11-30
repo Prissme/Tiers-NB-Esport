@@ -8,6 +8,7 @@
 
 const {
   ActionRowBuilder,
+  AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
@@ -23,6 +24,15 @@ const LOG_PREFIX = '[PrissPredictions]';
 const STARTING_BALANCE = 300;
 const MIN_BET = 10;
 const MAX_BET = 100000;
+
+// Bannière optionnelle de la prédiction (image envoyée via /predictions)
+const BANNER_MAX_BYTES = 8 * 1024 * 1024;
+const BANNER_EXTENSIONS = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp'
+};
 
 const WALLET_TABLE = 'lfn_prisscoins_wallets';
 const PREDICTIONS_TABLE = 'lfn_priss_predictions';
@@ -133,11 +143,20 @@ function buildProgressBar(count, total) {
   return `${'▰'.repeat(filled)}${'▱'.repeat(totalBlocks - filled)}`;
 }
 
-function buildPredictionEmbed(prediction, bets) {
+function formatBettors(count) {
+  return `${count} bettor${count === 1 ? '' : 's'}`;
+}
+
+// `bannerUrl` : image affichée en bannière (URL d'une pièce jointe du message ou attachment://...)
+function buildPredictionEmbed(prediction, bets, bannerUrl = null) {
   const pool1 = bets.filter((b) => b.option === 1).reduce((s, b) => s + b.amount, 0);
   const pool2 = bets.filter((b) => b.option === 2).reduce((s, b) => s + b.amount, 0);
   const totalPool = pool1 + pool2;
   const { odds1, odds2 } = computeLiveOdds(pool1, pool2);
+
+  // Nombre de personnes qui ont parié sur chaque option
+  const count1 = bets.filter((b) => b.option === 1).length;
+  const count2 = bets.filter((b) => b.option === 2).length;
 
   const isCancelled = prediction.status === 'cancelled';
   const isClosed = prediction.status === 'closed';
@@ -160,21 +179,23 @@ function buildPredictionEmbed(prediction, bets) {
     .addFields(
       {
         name: `🔵 ${prediction.option1_label} — Odds ${formatOdds(odds1)}`,
-        value: `${buildProgressBar(pool1, totalPool)}\n${pool1} PrissCoins wagered`,
+        value: `${buildProgressBar(pool1, totalPool)}\n${pool1} PrissCoins wagered • 👥 **${formatBettors(count1)}**`,
         inline: false
       },
       {
         name: `🔴 ${prediction.option2_label} — Odds ${formatOdds(odds2)}`,
-        value: `${buildProgressBar(pool2, totalPool)}\n${pool2} PrissCoins wagered`,
+        value: `${buildProgressBar(pool2, totalPool)}\n${pool2} PrissCoins wagered • 👥 **${formatBettors(count2)}**`,
         inline: false
       },
       {
         name: '📊 Total pot',
-        value: `${totalPool} PrissCoins wagered by ${bets.length} bettor(s)`,
+        value: `${totalPool} PrissCoins wagered by ${formatBettors(bets.length)}`,
         inline: false
       }
     )
     .setTimestamp(new Date());
+
+  if (bannerUrl) embed.setImage(bannerUrl);
 
   if (isCancelled) {
     embed.setFooter({ text: 'Prediction cancelled — every bet has been refunded.' });
@@ -221,8 +242,11 @@ async function refreshPredictionMessage(prediction) {
   const bets = await fetchBets(prediction.id);
   const isOpen = prediction.status === 'open';
 
+  // La bannière vit sur le message (pièce jointe) : on reprend l'URL fraîche renvoyée par Discord
+  const bannerUrl = message.embeds?.[0]?.image?.url || null;
+
   await message.edit({
-    embeds: [buildPredictionEmbed(prediction, bets)],
+    embeds: [buildPredictionEmbed(prediction, bets, bannerUrl)],
     components: isOpen ? [buildBetButtons(prediction.id, prediction, false)] : []
   }).catch((err) => ctx.warn('Unable to refresh prediction message:', err?.message || err));
 }
@@ -275,6 +299,12 @@ const slashCommands = [
         name: 'channel',
         description: 'Channel to post the prediction in (default: current channel)',
         type: ApplicationCommandOptionType.Channel,
+        required: false
+      },
+      {
+        name: 'image',
+        description: 'Banner image shown on the prediction (PNG, JPG, GIF or WEBP, max 8 MB)',
+        type: ApplicationCommandOptionType.Attachment,
         required: false
       }
     ]
@@ -363,6 +393,31 @@ async function handleCreateCommand(interaction) {
     return true;
   }
 
+  // Bannière optionnelle : on vérifie l'image puis on la ré-envoie avec le message du bot
+  // (l'URL d'une pièce jointe de slash command expire, donc on ne la réutilise pas telle quelle)
+  let bannerFile = null;
+  const image = interaction.options.getAttachment('image');
+  if (image) {
+    const extension = BANNER_EXTENSIONS[image.contentType?.split(';')[0].toLowerCase()];
+    if (!extension) {
+      await interaction.editReply({ content: '❌ The banner must be a PNG, JPG, GIF or WEBP image.' });
+      return true;
+    }
+    if (image.size > BANNER_MAX_BYTES) {
+      await interaction.editReply({ content: '❌ The banner is too large (max 8 MB).' });
+      return true;
+    }
+    try {
+      const response = await fetch(image.url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      bannerFile = new AttachmentBuilder(Buffer.from(await response.arrayBuffer()), { name: `banner.${extension}` });
+    } catch (err) {
+      ctx.error('Failed to download prediction banner:', err);
+      await interaction.editReply({ content: '❌ Unable to download the banner image, please try again.' });
+      return true;
+    }
+  }
+
   const { data: prediction, error } = await ctx.supabase
     .from(PREDICTIONS_TABLE)
     .insert({
@@ -384,8 +439,9 @@ async function handleCreateCommand(interaction) {
   }
 
   const sentMessage = await targetChannel.send({
-    embeds: [buildPredictionEmbed(prediction, [])],
-    components: [buildBetButtons(prediction.id, prediction, false)]
+    embeds: [buildPredictionEmbed(prediction, [], bannerFile ? `attachment://${bannerFile.name}` : null)],
+    components: [buildBetButtons(prediction.id, prediction, false)],
+    ...(bannerFile ? { files: [bannerFile] } : {})
   });
 
   await ctx.supabase.from(PREDICTIONS_TABLE).update({ message_id: sentMessage.id }).eq('id', prediction.id);
