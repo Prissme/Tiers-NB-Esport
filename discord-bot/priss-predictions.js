@@ -380,6 +380,24 @@ const slashCommands = [
 async function handleCreateCommand(interaction) {
   if (!interaction.isChatInputCommand() || interaction.commandName !== 'predictions') return false;
 
+  try {
+    return await createPredictionCommand(interaction);
+  } catch (err) {
+    ctx.error('Unhandled /predictions error:', err);
+    const content = '❌ Erreur inattendue lors de la création de la prédiction. Vérifie les permissions du bot dans ce salon et les logs.';
+    // Sans ce catch, l'interaction reste bloquée sur « réfléchit… » si le send Discord ou Supabase échoue.
+    if (interaction.deferred || interaction.replied) {
+      await interaction.editReply({ content }).catch(() => null);
+    } else {
+      await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => null);
+    }
+    return true;
+  }
+}
+
+async function createPredictionCommand(interaction) {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== 'predictions') return false;
+
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const option1 = interaction.options.getString('option1', true).trim();
