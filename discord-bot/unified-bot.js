@@ -1953,6 +1953,7 @@ async function handleApplyResultsSlash(interaction) {
 
 // ─── !promo on / off : message promo toutes les 50 messages dans un salon ─────
 const PROMO_INTERVAL = 50;
+const PROMO_DELETE_AFTER_MS = 7_000; // le message promo disparaît après 7 secondes
 const PROMO_LINK = 'https://www.exitlag.com/refer/10385273';
 const promoChannels = new Map(); // channelId -> { guildId, count }
 
@@ -2033,9 +2034,15 @@ async function handlePromoMessage(message) {
   state.count += 1;
   if (state.count < PROMO_INTERVAL) return;
   state.count = 0;
-  await message.channel.send({ embeds: [buildPromoEmbed()] }).catch((err) => {
+  const promoMessage = await message.channel.send({ embeds: [buildPromoEmbed()] }).catch((err) => {
     errorLog('Promo send failed:', err?.message || err);
+    return null;
   });
+  if (promoMessage) {
+    setTimeout(() => {
+      promoMessage.delete().catch(() => null);
+    }, PROMO_DELETE_AFTER_MS);
+  }
 }
 
 // ─── /hidetier et /showtier : masque ou réaffiche le rôle tier Discord ───────
