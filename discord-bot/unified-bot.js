@@ -1955,7 +1955,7 @@ async function handleApplyResultsSlash(interaction) {
 const tierLetterOf = (value) => tournamentPoints.TIER_LETTERS[value - 1];
 const formatSigned = (n) => (n > 0 ? `+${n}` : `${n}`);
 
-// Équipes inscrites du salon, avec leur tier moyen (joueur sans tier = E, moyenne arrondie à l'inférieur).
+// Équipes inscrites du salon, avec leur tier moyen (joueur sans tier = E, moyenne arrondie au plus proche).
 async function loadRegistrationTeams(channel, ignoreMessageId) {
   const messages = await fetchAllChannelMessagesChronological(channel);
   const teams = [];
@@ -2019,7 +2019,7 @@ function buildCheckTeamsPrompt(teams, tournamentName) {
   const teamLines = teams.map((team) => `- ${team.label} : Tier ${tierLetterOf(team.tierValue)}`);
   return [
     `Tournoi : ${tournamentName || '(nom du tournoi)'}`,
-    'Équipes et tier d\'équipe (moyenne des joueurs, arrondie à l\'inférieur) :',
+    'Équipes et tier d\'équipe (moyenne des joueurs, arrondie au plus proche) :',
     ...teamLines,
     '',
     'Envoie-moi le bracket (image) et donne-moi UNIQUEMENT le JSON ci-dessous, sans calculer les points (le bot les calcule) :',
@@ -2067,10 +2067,14 @@ async function runValidateTournament({ channel, guild, cupName, raw, confirm, ig
   const teams = await loadRegistrationTeams(channel, ignoreMessageId);
 
   // Les noms du bracket doivent correspondre aux inscriptions (insensible à la casse)
-  const teamByName = new Map(teams.map((team) => [team.label.toLowerCase(), team]));
+  const { cleanName } = tournamentPoints;
+  const teamByName = new Map(teams.map((team) => [cleanName(team.label).toLowerCase(), team]));
   const resolve = (name) => {
-    const team = teamByName.get(name.toLowerCase());
-    if (!team) throw new Error(`Équipe introuvable dans le salon : « ${name} ». Rien n'a été modifié.`);
+    const team = teamByName.get(cleanName(name).toLowerCase());
+    if (!team) {
+      const expected = teams.map((t) => `« ${t.label} »`).join(', ');
+      throw new Error(`Équipe introuvable : « ${cleanName(name)} ». Noms attendus : ${expected}. Rien n'a été modifié.`);
+    }
     return team.label;
   };
   const matches = normalized.map((match) => ({
