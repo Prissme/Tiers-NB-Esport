@@ -401,6 +401,52 @@ function buildAdminSlashCommands({ localizeText, optionType, adminPermission }) 
       }),
       dm_permission: false,
       default_member_permissions: adminPermission
+    },
+    {
+      name: 'checkteams',
+      description: localizeText({
+        fr: 'Analyse les équipes inscrites du salon : tier moyen et prompt pour le bracket',
+        en: 'Analyzes registered teams in this channel: average tier and bracket prompt'
+      }),
+      dm_permission: false,
+      default_member_permissions: adminPermission,
+      options: [
+        {
+          name: 'tournoi',
+          description: localizeText({ fr: 'Nom du tournoi (pour le prompt)', en: 'Tournament name (for the prompt)' }),
+          type: optionType.String,
+          required: false
+        }
+      ]
+    },
+    {
+      name: 'validatetournament',
+      description: localizeText({
+        fr: 'Applique un tournoi : points, achievements, winstreaks et W/L (aperçu sans confirm)',
+        en: 'Applies a tournament: points, achievements, winstreaks and W/L (preview without confirm)'
+      }),
+      dm_permission: false,
+      default_member_permissions: adminPermission,
+      options: [
+        {
+          name: 'tournoi',
+          description: localizeText({ fr: 'Nom du tournoi', en: 'Tournament name' }),
+          type: optionType.String,
+          required: true
+        },
+        {
+          name: 'json',
+          description: localizeText({ fr: 'JSON des 15 matchs ({"matches": [...]})', en: 'JSON of the 15 matches ({"matches": [...]})' }),
+          type: optionType.String,
+          required: true
+        },
+        {
+          name: 'confirm',
+          description: localizeText({ fr: 'Appliquer réellement (sinon aperçu)', en: 'Actually apply (otherwise preview)' }),
+          type: optionType.Boolean,
+          required: false
+        }
+      ]
     }
   ];
 
