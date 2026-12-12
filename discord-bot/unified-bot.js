@@ -1532,7 +1532,7 @@ async function handleTeamTiersCommand(message) {
     const teams = [];
 
     // messages est en ordre chronologique : on ignore le tout premier message du salon
-    for (const msg of messages.slice(1)) {
+    for (const msg of messages) {
       if (msg.id === status.id || msg.id === message.id || msg.author.bot) continue;
       const pingIds = parseOrderedMentionIds(msg.content)
         .filter((id) => !msg.mentions.users.get(id)?.bot)
@@ -1652,7 +1652,7 @@ function parseResultsJson(text) {
 async function buildRegistrationTeamMap(channel, ignoreMessageId) {
   const messages = await fetchAllChannelMessagesChronological(channel);
   const map = new Map();
-  for (const msg of messages.slice(1)) {
+  for (const msg of messages) {
     if (msg.author.bot || msg.id === ignoreMessageId) continue;
     const pingIds = parseOrderedMentionIds(msg.content)
       .filter((id) => !msg.mentions.users.get(id)?.bot)
@@ -1764,11 +1764,8 @@ async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ig
       const after = Math.max(RESULT_MIN_POINTS, base + team.total);
 
       const profile = profileByPlayer.get(player.id) || {};
-      // Mode calculé : winstreak = rounds gagnés dans ce tournoi (reset si 0 round gagné)
-      // Mode JSON simple : ancien comportement (+4 pour le gagnant)
-      const winstreak = team.roundsWon !== undefined
-        ? (team.roundsWon > 0 ? Number(profile.win_streak || 0) + team.roundsWon : 0)
-        : (team.place === 1 ? Number(profile.win_streak || 0) + RESULT_WINNER_WINSTREAK : 0);
+      // Winstreak : +4 pour le vainqueur du tournoi, 0 pour tous les autres
+      const winstreak = team.place === 1 ? Number(profile.win_streak || 0) + RESULT_WINNER_WINSTREAK : 0;
       // wins / losses du profil = sets gagnés / perdus (c'est sur eux que se calcule le winrate)
       const wins = Number(profile.wins || 0) + team.setsW;
       const losses = Number(profile.losses || 0) + team.setsL;
@@ -1963,7 +1960,7 @@ async function loadRegistrationTeams(channel, ignoreMessageId) {
   const messages = await fetchAllChannelMessagesChronological(channel);
   const teams = [];
   // messages est en ordre chronologique : on ignore le tout premier message du salon
-  for (const msg of messages.slice(1)) {
+  for (const msg of messages) {
     if (msg.id === ignoreMessageId || msg.author.bot) continue;
     const pingIds = parseOrderedMentionIds(msg.content)
       .filter((id) => !msg.mentions.users.get(id)?.bot)
@@ -2026,11 +2023,11 @@ function buildCheckTeamsPrompt(teams, tournamentName) {
     ...teamLines,
     '',
     'Envoie-moi le bracket (image) et donne-moi UNIQUEMENT le JSON ci-dessous, sans calculer les points (le bot les calcule) :',
-    '{"matches":[{"round":1,"team1":"Équipe A","team2":"Équipe B","sets":[2,0],"rounds":[6,1],"winner":"Équipe A"}]}',
+    '{"matches":[{"round":1,"team1":"Équipe A","team2":"Équipe B","sets":[2,0],"winner":"Équipe A"}]}',
     '- round : 1 = Round 1 (8 matchs), 2 = Quarts (4), 3 = Demies (2), 4 = Finale (1). 15 matchs au total.',
-    '- sets : sets gagnés par team1 et team2. rounds : rounds (parties) gagnés par team1 et team2.',
+    '- sets : sets gagnés par team1 et team2 (ex. [2, 1]).',
     '- team1, team2 et winner : noms EXACTS de la liste ci-dessus.',
-    '- Si un score de rounds n\'est pas visible sur le bracket, demande-le-moi avant de répondre.'
+    '- Ne demande aucun score de rounds : il n\'est pas utilisé.'
   ].join('\n');
 }
 
@@ -2087,7 +2084,7 @@ async function runValidateTournament({ channel, guild, cupName, raw, confirm, ig
   const rows = tournamentPoints.computeTournament({ matches, tierValues });
 
   const breakdown = rows.map((row) =>
-    `**${row.place}. ${row.team}** (Tier ${row.tier}) — matchs ${formatSigned(row.matchPts)} · élimination ${formatSigned(row.elimPts)} · bonus top ${formatSigned(row.bonus)} = **${formatSigned(row.total)} pts** · ${row.setsW}-${row.setsL} sets · ${row.roundsWon} rounds`
+    `**${row.place}. ${row.team}** (Tier ${row.tier}) — matchs ${formatSigned(row.matchPts)} · élimination ${formatSigned(row.elimPts)} · bonus top ${formatSigned(row.bonus)} = **${formatSigned(row.total)} pts** · ${row.setsW}-${row.setsL} sets`
   );
   await sendResultLines(breakdown, send);
 
