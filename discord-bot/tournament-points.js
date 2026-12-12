@@ -4,7 +4,7 @@
 // Bracket attendu : 16 équipes, élimination directe, 4 rounds
 //   round 1 = Round 1 (8 matchs), round 2 = Quarts (4), round 3 = Demies (2), round 4 = Finale (1)
 //
-// Valeurs de tier : E=1, D=2, C=3, B=4, A=5, S=6. Le tier d'une équipe = moyenne des joueurs, arrondie à l'inférieur.
+// Valeurs de tier : E=1, D=2, C=3, B=4, A=5, S=6. Le tier d'une équipe = moyenne des joueurs, arrondie au plus proche.
 
 const TIER_LETTERS = ['E', 'D', 'C', 'B', 'A', 'S'];
 const TIER_S = 6;
@@ -13,9 +13,14 @@ const ROUND_COUNTS = { 1: 8, 2: 4, 3: 2, 4: 1 };
 const TOTAL_MATCHES = 15;
 const TEAM_COUNT = 16;
 
+// Normalise un nom d'équipe : espaces multiples et bords supprimés (les noms Discord en ont souvent).
+function cleanName(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
 function teamTierValue(playerValues) {
   const average = playerValues.reduce((sum, value) => sum + value, 0) / playerValues.length;
-  return Math.min(TIER_S, Math.max(1, Math.floor(average)));
+  return Math.min(TIER_S, Math.max(1, Math.round(average)));
 }
 
 // Points gagnés / perdus pour un match, vu depuis l'équipe.
@@ -62,18 +67,19 @@ function normalizeMatches(rawMatches) {
     if (!Object.prototype.hasOwnProperty.call(ROUND_COUNTS, raw?.round)) {
       throw new Error(`${where} : "round" doit valoir 1, 2, 3 ou 4.`);
     }
-    if (typeof raw.team1 !== 'string' || typeof raw.team2 !== 'string' || raw.team1.trim() === raw.team2.trim()) {
+    if (typeof raw.team1 !== 'string' || typeof raw.team2 !== 'string' || cleanName(raw.team1) === cleanName(raw.team2)) {
       throw new Error(`${where} : "team1" et "team2" doivent être deux équipes différentes.`);
     }
     if (!Array.isArray(raw.sets) || raw.sets.length !== 2 || !raw.sets.every(Number.isInteger)) {
       throw new Error(`${where} : "sets" doit être [sets team1, sets team2], ex. [2, 1].`);
     }
 
-    const team1 = raw.team1.trim();
-    const team2 = raw.team2.trim();
+    const team1 = cleanName(raw.team1);
+    const team2 = cleanName(raw.team2);
+    const winnerName = cleanName(raw.winner);
     let winner;
-    if (raw.winner?.trim?.() === team1) winner = team1;
-    else if (raw.winner?.trim?.() === team2) winner = team2;
+    if (winnerName === team1) winner = team1;
+    else if (winnerName === team2) winner = team2;
     else throw new Error(`${where} : "winner" doit être team1 ou team2.`);
 
     const winnerSets = winner === team1 ? raw.sets[0] : raw.sets[1];
@@ -172,6 +178,7 @@ function computeTournament({ matches, tierValues }) {
 
 module.exports = {
   TIER_LETTERS,
+  cleanName,
   teamTierValue,
   matchPoints,
   eliminationPoints,
