@@ -53,6 +53,7 @@ const {
 } = require('./world-country-leaderboard');
 const { initCountryRoles } = require('./country-roles');
 const { buildAdminSlashCommands } = require('./commands/admin-slash-commands');
+const tournamentPoints = require('./tournament-points');
 const { sendWelcomeDM } = require('./welcome');
 const {
   buildSeasonStartEmbed,
@@ -1676,7 +1677,7 @@ async function sendResultLines(lines, send) {
   }
 }
 
-async function runApplyResults({ channel, guild, cupName, raw, confirm, ignoreMessageId, reply, send }) {
+async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ignoreMessageId, reply, send }) {
   if (!cupName) {
     return reply('Usage : `!applyresults <nom du tournoi> [confirm]` avec le JSON (ou `/applyresults`).');
   }
@@ -1684,7 +1685,7 @@ async function runApplyResults({ channel, guild, cupName, raw, confirm, ignoreMe
     return reply("❌ Nom de tournoi invalide (80 caractères max, sans crochets, accolades ni guillemets). Rien n'a été modifié.");
   }
 
-  const results = parseResultsJson(raw);
+  const results = rows ?? parseResultsJson(raw);
 
   const { data: alreadyApplied, error: appliedError } = await supabase
     .from('lfn_applied_cups')
@@ -1763,18 +1764,20 @@ async function runApplyResults({ channel, guild, cupName, raw, confirm, ignoreMe
       const after = Math.max(RESULT_MIN_POINTS, base + team.total);
 
       const profile = profileByPlayer.get(player.id) || {};
-      const winstreak = team.place === 1 ? Number(profile.win_streak || 0) + RESULT_WINNER_WINSTREAK : 0;
+      // Mode calculé : winstreak = rounds gagnés dans ce tournoi (reset si 0 round gagné)
+      // Mode JSON simple : ancien comportement (+4 pour le gagnant)
+      const winstreak = team.roundsWon !== undefined
+        ? (team.roundsWon > 0 ? Number(profile.win_streak || 0) + team.roundsWon : 0)
+        : (team.place === 1 ? Number(profile.win_streak || 0) + RESULT_WINNER_WINSTREAK : 0);
       // wins / losses du profil = sets gagnés / perdus (c'est sur eux que se calcule le winrate)
       const wins = Number(profile.wins || 0) + team.setsW;
       const losses = Number(profile.losses || 0) + team.setsL;
 
       const currentDescription = (profile.description || '').trim();
       let description = currentDescription;
-      const achievement = team.place === 1
-        ? `- **TOP 1** ${cupName}`
-        : team.place === 2
-          ? `- **TOP 2** ${cupName}`
-          : null;
+      // Égalités : demi-finalistes = TOP 3-4, quarts = TOP 5-8
+      const achievementLabel = { 1: 'TOP 1', 2: 'TOP 2', 3: 'TOP 3-4', 5: 'TOP 5-8' }[team.place];
+      const achievement = achievementLabel ? `- **${achievementLabel}** ${cupName}` : null;
       if (achievement && !description.includes(achievement)) {
         description = description ? `${description}\n${achievement}` : achievement;
       }
@@ -1947,6 +1950,250 @@ async function handleApplyResultsSlash(interaction) {
     });
   } catch (err) {
     errorLog('/applyresults failed:', err);
+    await reply(`❌ Erreur : ${err?.message || err}. Rien n'a été marqué comme appliqué.`);
+  }
+}
+
+// ─── /checkteams & /validatetournament : points calculés par le bot ──────────
+const tierLetterOf = (value) => tournamentPoints.TIER_LETTERS[value - 1];
+const formatSigned = (n) => (n > 0 ? `+${n}` : `${n}`);
+
+// Équipes inscrites du salon, avec leur tier moyen (joueur sans tier = E, moyenne arrondie à l'inférieur).
+async function loadRegistrationTeams(channel, ignoreMessageId) {
+  const messages = await fetchAllChannelMessagesChronological(channel);
+  const teams = [];
+  // messages est en ordre chronologique : on ignore le tout premier message du salon
+  for (const msg of messages.slice(1)) {
+    if (msg.id === ignoreMessageId || msg.author.bot) continue;
+    const pingIds = parseOrderedMentionIds(msg.content)
+      .filter((id) => !msg.mentions.users.get(id)?.bot)
+      .slice(0, TEAM_TIER_PING_LIMIT);
+    if (pingIds.length === 0) continue;
+    teams.push({ url: msg.url, label: teamLabelFromContent(msg.content), pingIds });
+  }
+
+  const allDiscordIds = [...new Set(teams.flatMap((team) => team.pingIds))];
+  const tierByDiscordId = new Map();
+  if (allDiscordIds.length > 0) {
+    const seasonId = await getActiveSeasonId();
+    const { data: players, error: playersError } = await supabase
+      .from('players')
+      .select('id, discord_id')
+      .in('discord_id', allDiscordIds);
+    if (playersError) throw playersError;
+
+    const playerIdToDiscord = new Map((players || []).map((row) => [row.id, row.discord_id]));
+    if (seasonId && playerIdToDiscord.size > 0) {
+      const { data: tierRows, error: tierError } = await supabase
+        .from('lfn_player_tier_points')
+        .select('player_id, tier')
+        .eq('season_id', seasonId)
+        .in('player_id', [...playerIdToDiscord.keys()]);
+      if (tierError) throw tierError;
+      for (const row of tierRows || []) {
+        const letter = tierLabelToLetter(row.tier);
+        if (letter) tierByDiscordId.set(playerIdToDiscord.get(row.player_id), letter);
+      }
+    }
+  }
+
+  return teams.map((team) => {
+    const values = [];
+    const unranked = [];
+    for (const discordId of team.pingIds) {
+      const letter = tierByDiscordId.get(discordId);
+      if (letter) {
+        values.push(ROOM_TIER_ORDER.indexOf(letter) + 1);
+      } else {
+        values.push(1);
+        unranked.push(discordId);
+      }
+    }
+    return {
+      ...team,
+      unranked,
+      average: values.reduce((sum, value) => sum + value, 0) / values.length,
+      tierValue: tournamentPoints.teamTierValue(values)
+    };
+  });
+}
+
+function buildCheckTeamsPrompt(teams, tournamentName) {
+  const teamLines = teams.map((team) => `- ${team.label} : Tier ${tierLetterOf(team.tierValue)}`);
+  return [
+    `Tournoi : ${tournamentName || '(nom du tournoi)'}`,
+    'Équipes et tier d\'équipe (moyenne des joueurs, arrondie à l\'inférieur) :',
+    ...teamLines,
+    '',
+    'Envoie-moi le bracket (image) et donne-moi UNIQUEMENT le JSON ci-dessous, sans calculer les points (le bot les calcule) :',
+    '{"matches":[{"round":1,"team1":"Équipe A","team2":"Équipe B","sets":[2,0],"rounds":[6,1],"winner":"Équipe A"}]}',
+    '- round : 1 = Round 1 (8 matchs), 2 = Quarts (4), 3 = Demies (2), 4 = Finale (1). 15 matchs au total.',
+    '- sets : sets gagnés par team1 et team2. rounds : rounds (parties) gagnés par team1 et team2.',
+    '- team1, team2 et winner : noms EXACTS de la liste ci-dessus.',
+    '- Si un score de rounds n\'est pas visible sur le bracket, demande-le-moi avant de répondre.'
+  ].join('\n');
+}
+
+async function runCheckTeams({ channel, tournamentName, ignoreMessageId, send }) {
+  const teams = await loadRegistrationTeams(channel, ignoreMessageId);
+  if (teams.length === 0) {
+    return send('Aucune inscription trouvée dans ce salon.');
+  }
+
+  const lines = teams.map((team, index) => {
+    const extra = team.unranked.length
+      ? ` — sans tier (comptés E) : ${team.unranked.map((id) => `<@${id}>`).join(' ')}`
+      : '';
+    return `**${index + 1}.** [${team.label}](${team.url}) — **Tier ${tierLetterOf(team.tierValue)}** (moyenne ${team.average.toFixed(2)}, ${team.pingIds.length} joueur(s))${extra}`;
+  });
+  await sendResultLines(lines, send);
+  await send(`Prompt à me donner :\n\`\`\`\n${buildCheckTeamsPrompt(teams, tournamentName)}\n\`\`\``);
+}
+
+// Extrait l'objet JSON { "matches": [...] } du texte (message ou pièce jointe).
+function parseTournamentJson(text) {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) {
+    throw new Error('JSON introuvable (attendu un objet avec une clé "matches").');
+  }
+  const parsed = JSON.parse(text.slice(start, end + 1));
+  return parsed.matches;
+}
+
+async function runValidateTournament({ channel, guild, cupName, raw, confirm, ignoreMessageId, reply, send }) {
+  if (!cupName) {
+    return reply('Usage : `!validatetournament <nom du tournoi> [confirm]` avec le JSON des matchs (ou `/validatetournament`).');
+  }
+
+  const normalized = tournamentPoints.normalizeMatches(parseTournamentJson(raw));
+  const teams = await loadRegistrationTeams(channel, ignoreMessageId);
+
+  // Les noms du bracket doivent correspondre aux inscriptions (insensible à la casse)
+  const teamByName = new Map(teams.map((team) => [team.label.toLowerCase(), team]));
+  const resolve = (name) => {
+    const team = teamByName.get(name.toLowerCase());
+    if (!team) throw new Error(`Équipe introuvable dans le salon : « ${name} ». Rien n'a été modifié.`);
+    return team.label;
+  };
+  const matches = normalized.map((match) => ({
+    ...match,
+    team1: resolve(match.team1),
+    team2: resolve(match.team2),
+    winner: resolve(match.winner)
+  }));
+  const tierValues = new Map(teams.map((team) => [team.label, team.tierValue]));
+
+  const rows = tournamentPoints.computeTournament({ matches, tierValues });
+
+  const breakdown = rows.map((row) =>
+    `**${row.place}. ${row.team}** (Tier ${row.tier}) — matchs ${formatSigned(row.matchPts)} · élimination ${formatSigned(row.elimPts)} · bonus top ${formatSigned(row.bonus)} = **${formatSigned(row.total)} pts** · ${row.setsW}-${row.setsL} sets · ${row.roundsWon} rounds`
+  );
+  await sendResultLines(breakdown, send);
+
+  return runApplyResults({ channel, guild, cupName, raw: null, rows, confirm, ignoreMessageId, reply, send });
+}
+
+async function handleCheckTeamsCommand(message, args) {
+  const noMentions = { allowedMentions: { parse: [], repliedUser: false } };
+  if (!message.member?.permissions.has('ManageGuild')) {
+    return message.reply({ content: '❌ Commande réservée aux admins.', ...noMentions });
+  }
+  try {
+    await runCheckTeams({
+      channel: message.channel,
+      tournamentName: args.join(' ').trim(),
+      ignoreMessageId: message.id,
+      send: (content) => message.channel.send({ content, ...noMentions })
+    });
+  } catch (err) {
+    errorLog('!checkteams failed:', err);
+    await message.reply({ content: `❌ Erreur : ${err?.message || err}`, ...noMentions });
+  }
+}
+
+async function handleValidateTournamentCommand(message, args) {
+  const noMentions = { allowedMentions: { parse: [], repliedUser: false } };
+  const reply = (content) => message.reply({ content, ...noMentions });
+
+  if (!message.member?.permissions.has('ManageGuild')) {
+    return reply('❌ Commande réservée aux admins.');
+  }
+
+  const jsonStart = args.findIndex((arg) => /^(\[|\{|```)/.test(arg));
+  const nameArgs = jsonStart === -1 ? args : args.slice(0, jsonStart);
+  const confirm = args.some((arg) => arg.toLowerCase() === 'confirm');
+  const cupName = nameArgs.filter((arg) => arg.toLowerCase() !== 'confirm').join(' ').trim();
+
+  try {
+    let raw = message.content;
+    const attachment = message.attachments.first();
+    if (attachment) {
+      raw = await (await fetch(attachment.url)).text();
+    }
+    await runValidateTournament({
+      channel: message.channel,
+      guild: message.guild,
+      cupName,
+      raw,
+      confirm,
+      ignoreMessageId: message.id,
+      reply,
+      send: (content) => message.channel.send({ content, ...noMentions })
+    });
+  } catch (err) {
+    errorLog('!validatetournament failed:', err);
+    await reply(`❌ Erreur : ${err?.message || err}. Rien n'a été marqué comme appliqué.`);
+  }
+}
+
+async function handleCheckTeamsSlash(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!interaction.memberPermissions?.has('ManageGuild')) {
+    await interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
+    return;
+  }
+
+  await interaction.deferReply(ephemeral);
+  const noMentions = { allowedMentions: { parse: [] } };
+  try {
+    await runCheckTeams({
+      channel: interaction.channel,
+      tournamentName: (interaction.options.getString('tournoi') || '').trim(),
+      ignoreMessageId: null,
+      send: (content) => interaction.followUp({ content, ...ephemeral, ...noMentions })
+    });
+    await interaction.editReply({ content: '✅ Analyse terminée.', ...noMentions });
+  } catch (err) {
+    errorLog('/checkteams failed:', err);
+    await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}`, ...noMentions });
+  }
+}
+
+async function handleValidateTournamentSlash(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!interaction.memberPermissions?.has('ManageGuild')) {
+    await interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
+    return;
+  }
+
+  await interaction.deferReply(ephemeral);
+  const noMentions = { allowedMentions: { parse: [] } };
+  const reply = (content) => interaction.editReply({ content, ...noMentions });
+
+  try {
+    await runValidateTournament({
+      channel: interaction.channel,
+      guild: interaction.guild,
+      cupName: interaction.options.getString('tournoi', true).trim(),
+      raw: interaction.options.getString('json', true),
+      confirm: interaction.options.getBoolean('confirm') === true,
+      ignoreMessageId: null,
+      reply,
+      send: (content) => interaction.followUp({ content, ...ephemeral, ...noMentions })
+    });
+  } catch (err) {
+    errorLog('/validatetournament failed:', err);
     await reply(`❌ Erreur : ${err?.message || err}. Rien n'a été marqué comme appliqué.`);
   }
 }
@@ -2361,7 +2608,9 @@ async function handleAdminSlashCommand(interaction) {
       'welcometest',
       'disablepl',
       'enablepl',
-      'applyresults'
+      'applyresults',
+      'checkteams',
+      'validatetournament'
     ].includes(command)
   ) {
     return false;
@@ -2523,6 +2772,16 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'applyresults') {
     await handleApplyResultsSlash(interaction);
+    return true;
+  }
+
+  if (command === 'checkteams') {
+    await handleCheckTeamsSlash(interaction);
+    return true;
+  }
+
+  if (command === 'validatetournament') {
+    await handleValidateTournamentSlash(interaction);
     return true;
   }
 
@@ -10859,6 +11118,16 @@ async function handleMessage(message) {
 
   if (command === 'applyresults') {
     await handleApplyResultsCommand(message, args);
+    return;
+  }
+
+  if (command === 'checkteams') {
+    await handleCheckTeamsCommand(message, args);
+    return;
+  }
+
+  if (command === 'validatetournament') {
+    await handleValidateTournamentCommand(message, args);
     return;
   }
 
