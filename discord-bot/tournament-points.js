@@ -68,9 +68,6 @@ function normalizeMatches(rawMatches) {
     if (!Array.isArray(raw.sets) || raw.sets.length !== 2 || !raw.sets.every(Number.isInteger)) {
       throw new Error(`${where} : "sets" doit être [sets team1, sets team2], ex. [2, 1].`);
     }
-    if (!Array.isArray(raw.rounds) || raw.rounds.length !== 2 || !raw.rounds.every((n) => Number.isInteger(n) && n >= 0)) {
-      throw new Error(`${where} : "rounds" manquant ou invalide (rounds gagnés par team1 et team2, ex. [7, 4]).`);
-    }
 
     const team1 = raw.team1.trim();
     const team2 = raw.team2.trim();
@@ -86,7 +83,7 @@ function normalizeMatches(rawMatches) {
     }
 
     roundCounts[raw.round] = (roundCounts[raw.round] || 0) + 1;
-    return { round: raw.round, team1, team2, sets: raw.sets, rounds: raw.rounds, winner };
+    return { round: raw.round, team1, team2, sets: raw.sets, winner };
   });
 
   for (const [round, expected] of Object.entries(ROUND_COUNTS)) {
@@ -142,7 +139,6 @@ function computeTournament({ matches, tierValues }) {
     let matchTotal = 0;
     let setsW = 0;
     let setsL = 0;
-    let roundsWon = 0;
 
     for (const match of matches) {
       if (match.team1 !== team && match.team2 !== team) continue;
@@ -154,7 +150,6 @@ function computeTournament({ matches, tierValues }) {
       matchTotal += matchPoints({ teamValue, oppValue, won: match.winner === team });
       setsW += isTeam1 ? match.sets[0] : match.sets[1];
       setsL += isTeam1 ? match.sets[1] : match.sets[0];
-      roundsWon += isTeam1 ? match.rounds[0] : match.rounds[1];
     }
 
     const place = placements.get(team);
@@ -170,8 +165,7 @@ function computeTournament({ matches, tierValues }) {
       bonus,
       total: matchTotal + elimPts + bonus,
       setsW,
-      setsL,
-      roundsWon
+      setsL
     };
   }).sort((a, b) => a.place - b.place || b.total - a.total);
 }
