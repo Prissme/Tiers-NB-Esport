@@ -1,16 +1,19 @@
 // Calcul des points d'un tournoi à partir des matchs du bracket.
 // Module pur (aucun accès Discord / Supabase) pour pouvoir être testé seul.
 //
-// Bracket attendu : 16 équipes, élimination directe, 4 rounds
-//   round 1 = Round 1 (8 matchs), round 2 = Quarts (4), round 3 = Demies (2), round 4 = Finale (1)
+// Bracket attendu : 16 équipes, élimination directe + petite finale
+//   round 1 = Round 1 (8 matchs), round 2 = Quarts (4), round 3 = Demies (2),
+//   round 4 = Finale (1), round 5 = Petite finale (1)  →  16 matchs au total
 //
 // Valeurs de tier : E=1, D=2, C=3, B=4, A=5, S=6. Le tier d'une équipe = moyenne des joueurs, arrondie au plus proche.
 
 const TIER_LETTERS = ['E', 'D', 'C', 'B', 'A', 'S'];
-const TIER_S = 6;
+const TIER_B = 4;
 const TIER_A = 5;
-const ROUND_COUNTS = { 1: 8, 2: 4, 3: 2, 4: 1 };
-const TOTAL_MATCHES = 15;
+const TIER_S = 6;
+const ROUND_COUNTS = { 1: 8, 2: 4, 3: 2, 4: 1, 5: 1 };
+const PETITE_FINALE_ROUND = 5;
+const TOTAL_MATCHES = 16;
 const TEAM_COUNT = 16;
 
 // Normalise un nom d'équipe : espaces multiples et bords supprimés (les noms Discord en ont souvent).
@@ -25,37 +28,45 @@ function teamTierValue(playerValues) {
 
 // Points gagnés / perdus pour un match, vu depuis l'équipe.
 function matchPoints({ teamValue, oppValue, won }) {
+  const gap = Math.abs(teamValue - oppValue);
   if (won) {
-    if (oppValue < teamValue) return teamValue - oppValue >= 3 ? 0 : 1; // vs tier inférieur
+    if (oppValue < teamValue) return gap >= 3 ? 0 : 1;          // vs tier inférieur
     if (oppValue === teamValue) return teamValue === TIER_S ? 1 : 2; // vs même tier
-    return oppValue === TIER_S ? 2 : 3; // vs tier supérieur
+    return gap >= 3 ? 5 : 3;                                    // vs tier supérieur
   }
-  if (oppValue < teamValue) return -3; // défaite vs tier inférieur
-  if (oppValue === teamValue) return -2; // défaite vs même tier
-  return -1; // défaite vs tier supérieur
+  if (oppValue < teamValue) return gap >= 3 ? -5 : -3;          // défaite vs tier inférieur
+  if (oppValue === teamValue) return -2;                        // défaite vs même tier
+  return -1;                                                    // défaite vs tier supérieur
 }
 
-// Pénalité d'élimination, selon le round où l'équipe est sortie.
-function eliminationPoints(round, teamValue) {
-  if (round === 1) return teamValue >= TIER_A ? -3 : -1;
-  if (round === 2) return teamValue >= TIER_A ? -1 : 0;
+// Points selon le round de sortie (round 4 = finale, perdant = 2e).
+const ELIMINATION_POINTS = { 1: -1, 2: 0, 3: 1, 4: 2 };
+function eliminationPoints(round) {
+  return ELIMINATION_POINTS[round] ?? 0;
+}
+
+// Bonus de placement (top 1 = +3, top 2 = +2, top 3-4 = +1).
+function topBonus(place) {
+  if (place === 1) return 3;
+  if (place === 2) return 2;
+  if (place === 3 || place === 4) return 1;
   return 0;
 }
 
-// Bonus de placement (top 1 = +3, top 2 = +2, top 3-4 = +1), réduit selon le tier de l'équipe.
-function topBonus(place, teamValue) {
-  const base = place === 1 ? 3 : place === 2 ? 2 : place === 3 ? 1 : 0;
-  if (base === 0) return 0;
-  if (teamValue === TIER_S) return base - 2;
-  if (teamValue === TIER_A) return base - 1;
-  return base;
+// Malus de tier, retiré du total : B = -1, A = -2, S = -3.
+function tierMalus(teamValue) {
+  if (teamValue === TIER_S) return -3;
+  if (teamValue === TIER_A) return -2;
+  if (teamValue === TIER_B) return -1;
+  return 0;
 }
 
-// Place d'une équipe selon le round où elle est sortie (finale : 2e, demies : 3-4, quarts : 5-8, R1 : 9-16).
+// Place d'une équipe selon le round où elle est sortie (finale : 2e, demies : 3, quarts : 5-8, R1 : 9-16).
+// Les places 3 et 4 de la petite finale sont attribuées à part dans computePlacements.
 const PLACE_BY_ELIMINATION_ROUND = { 4: 2, 3: 3, 2: 5, 1: 9 };
 
 // Valide la structure des matchs et renvoie des matchs normalisés.
-// Match attendu : { round, team1, team2, sets: [s1, s2], rounds: [r1, r2], winner }
+// Match attendu : { round, team1, team2, sets: [s1, s2], winner }
 function normalizeMatches(rawMatches) {
   if (!Array.isArray(rawMatches) || rawMatches.length !== TOTAL_MATCHES) {
     throw new Error(`Il faut ${TOTAL_MATCHES} matchs (reçu ${Array.isArray(rawMatches) ? rawMatches.length : 0}).`);
@@ -65,7 +76,7 @@ function normalizeMatches(rawMatches) {
   const matches = rawMatches.map((raw, index) => {
     const where = `match ${index + 1}`;
     if (!Object.prototype.hasOwnProperty.call(ROUND_COUNTS, raw?.round)) {
-      throw new Error(`${where} : "round" doit valoir 1, 2, 3 ou 4.`);
+      throw new Error(`${where} : "round" doit valoir 1, 2, 3, 4 ou 5.`);
     }
     if (typeof raw.team1 !== 'string' || typeof raw.team2 !== 'string' || cleanName(raw.team1) === cleanName(raw.team2)) {
       throw new Error(`${where} : "team1" et "team2" doivent être deux équipes différentes.`);
@@ -101,13 +112,15 @@ function normalizeMatches(rawMatches) {
   return matches;
 }
 
-// Calcule la place, la round d'élimination et l'équipe qui a perdu chaque équipe.
+// Calcule la place et le round de défaite de chaque équipe.
+// La petite finale (round 5) ne compte pas comme élimination : ses joueurs ont déjà perdu en demi-finale.
 function computePlacements(matches) {
   const teams = new Set();
-  const eliminatedIn = new Map(); // équipe -> round de sa seule défaite
+  const eliminatedIn = new Map(); // équipe -> round de sa défaite (hors petite finale)
   for (const match of matches) {
     teams.add(match.team1);
     teams.add(match.team2);
+    if (match.round === PETITE_FINALE_ROUND) continue;
     const loser = match.winner === match.team1 ? match.team2 : match.team1;
     if (eliminatedIn.has(loser)) {
       throw new Error(`« ${loser} » apparaît en défaite plus d'une fois : bracket incohérent.`);
@@ -128,6 +141,18 @@ function computePlacements(matches) {
   placements.set(champions[0], 1);
   for (const [team, round] of eliminatedIn) {
     placements.set(team, PLACE_BY_ELIMINATION_ROUND[round]);
+  }
+
+  const petite = matches.find((match) => match.round === PETITE_FINALE_ROUND);
+  if (petite) {
+    for (const team of [petite.team1, petite.team2]) {
+      if (eliminatedIn.get(team) !== 3) {
+        throw new Error(`« ${team} » doit avoir perdu en demi-finale pour jouer la petite finale.`);
+      }
+    }
+    const petiteLoser = petite.winner === petite.team1 ? petite.team2 : petite.team1;
+    placements.set(petite.winner, 3);
+    placements.set(petiteLoser, 4);
   }
 
   return { placements, eliminatedIn };
@@ -159,8 +184,9 @@ function computeTournament({ matches, tierValues }) {
     }
 
     const place = placements.get(team);
-    const elimPts = eliminatedIn.has(team) ? eliminationPoints(eliminatedIn.get(team), teamValue) : 0;
-    const bonus = topBonus(place, teamValue);
+    const elimPts = eliminatedIn.has(team) ? eliminationPoints(eliminatedIn.get(team)) : 0;
+    const bonus = topBonus(place);
+    const tierPts = tierMalus(teamValue);
 
     return {
       team,
@@ -169,7 +195,8 @@ function computeTournament({ matches, tierValues }) {
       matchPts: matchTotal,
       elimPts,
       bonus,
-      total: matchTotal + elimPts + bonus,
+      tierPts,
+      total: matchTotal + elimPts + bonus + tierPts,
       setsW,
       setsL
     };
@@ -183,6 +210,7 @@ module.exports = {
   matchPoints,
   eliminationPoints,
   topBonus,
+  tierMalus,
   normalizeMatches,
   computePlacements,
   computeTournament
