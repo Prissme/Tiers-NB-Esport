@@ -53,6 +53,7 @@ const {
 } = require('./world-country-leaderboard');
 const { initCountryRoles } = require('./country-roles');
 const { buildAdminSlashCommands } = require('./commands/admin-slash-commands');
+const { createTierAchievements } = require('./tier-achievements');
 const tournamentPoints = require('./tournament-points');
 const { sendWelcomeDM } = require('./welcome');
 const {
@@ -352,6 +353,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: { persistSession: false }
 });
 global.supabase = supabase;
+const tierAchievements = createTierAchievements({ supabase });
 const performanceStores = createPerformanceStores({
   supabase,
   logger: {
@@ -1771,13 +1773,11 @@ async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ig
       const losses = Number(profile.losses || 0) + team.setsL;
 
       const currentDescription = (profile.description || '').trim();
-      let description = currentDescription;
       // Égalités : demi-finalistes = TOP 3-4, quarts = TOP 5-8
       const achievementLabel = { 1: 'TOP 1', 2: 'TOP 2', 3: 'TOP 3-4', 5: 'TOP 5-8' }[team.place];
-      const achievement = achievementLabel ? `- **${achievementLabel}** ${cupName}` : null;
-      if (achievement && !description.includes(achievement)) {
-        description = description ? `${description}\n${achievement}` : achievement;
-      }
+      const description = achievementLabel
+        ? tierAchievements.appendLine(currentDescription, `**${achievementLabel}** ${cupName}`)
+        : currentDescription;
 
       changes.push({
         playerId: player.id,
@@ -7309,6 +7309,7 @@ async function handleTierCommand(message) {
   const earnings = Number(siteTierPlayer.earnings || 0);
   const winStreak = Number(siteTierPlayer.winStreak || 0);
 
+  const achievementsText = tierAchievements.formatForDisplay(description);
   const embedFields = [
     { name: 'Global Rank', value: `**${rankLabel}**`, inline: true },
     { name: 'Points', value: `**${Math.round(Number(siteTierPlayer.points || 0))}**`, inline: true },
@@ -7342,7 +7343,7 @@ async function handleTierCommand(message) {
       new EmbedBuilder()
         .setColor(PUBLIC_TIER_COLORS[siteTierPlayer.tier] || 0x00b894)
         .setTitle(`${TROPHY_EMOJI} ${tierEmoji ? `${tierEmoji} ` : ''}${tierLabel.toUpperCase()}`)
-        .setDescription(description ? `📝 ${description}` : '‎')
+        .setDescription(achievementsText ? `📝 ${achievementsText}` : '‎')
         .addFields(...embedFields)
         .setThumbnail(targetUser.displayAvatarURL({ extension: 'png', size: 256 }))
     ]
@@ -9256,6 +9257,7 @@ async function handleInteraction(interaction) {
   if (await bracketPredictions.handleInteraction(interaction)) return;
   if (await tournamentPredictions.handleInteraction(interaction)) return;
   if (await prissPredictions.handleInteraction(interaction)) return;
+  if (await tierAchievements.handleInteraction(interaction)) return;
   const handledByTournament = await handleTournamentInteractions(interaction);
   if (handledByTournament) return; 
 
@@ -10883,6 +10885,7 @@ async function onReady(readyClient) {
       adminPermission: String(PermissionsBitField.Flags.ManageGuild)
     }),
     ...buildStaffSlashCommands({ localizeText, optionType: ApplicationCommandOptionType }),
+    ...tierAchievements.buildSlashCommands(),
     ...(Array.isArray(slashCommandsData) ? slashCommandsData : []),
     ...(Array.isArray(tournamentPredictions.slashCommands) ? tournamentPredictions.slashCommands : []),
     ...(Array.isArray(bracketPredictions.slashCommands) ? bracketPredictions.slashCommands : []),
