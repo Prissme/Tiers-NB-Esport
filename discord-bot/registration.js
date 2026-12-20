@@ -54,16 +54,16 @@ function fail(reason) {
 function parseRegistrationContent(content) {
   const lines = String(content ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length < 1 + MAIN_MIN) {
-    return fail("il faut le nom de l'équipe puis 3 ou 4 joueurs, un par ligne.");
+    return fail("expected a team name line, then 3 or 4 players, one per line.");
   }
 
   const nameLine = lines[0];
   if (nameLine.includes('@') || mentionIds(nameLine).length > 0) {
-    return fail("le nom d'équipe (1re ligne) ne doit pas contenir de ping.");
+    return fail("the team name (first line) must not contain a ping.");
   }
   const teamName = nameLine.replace(/\s+/g, ' ');
   if (teamName.length > TEAM_NAME_MAX) {
-    return fail(`nom d'équipe trop long (${TEAM_NAME_MAX} caractères max).`);
+    return fail(`team name too long (max ${TEAM_NAME_MAX} characters).`);
   }
 
   const playerIds = [];
@@ -77,21 +77,21 @@ function parseRegistrationContent(content) {
     }
     const match = line.match(PING_ONLY_RE);
     if (!match) {
-      return fail(`ligne « ${line.slice(0, 50)} » : un joueur par ligne, au format @ping ou - @ping.`);
+      return fail(`line « ${line.slice(0, 50)} »: one player per line, format @ping or - @ping.`);
     }
     playerIds.push(match[1]);
   }
 
   if (playerIds.length < MAIN_MIN || playerIds.length > MAIN_MAX) {
-    return fail(`${playerIds.length} joueur(s) avant « sub », il en faut ${MAIN_MIN} ou ${MAIN_MAX}.`);
+    return fail(`${playerIds.length} player(s) before « sub », ${MAIN_MIN} or ${MAIN_MAX} required.`);
   }
   if (new Set(playerIds).size !== playerIds.length) {
-    return fail('un joueur est en double dans l\'équipe.');
+    return fail('a player is listed twice in the team.');
   }
 
   const subIds = [...new Set(subLines.flatMap(mentionIds))];
   if (subIds.some((id) => playerIds.includes(id))) {
-    return fail('un remplaçant est aussi titulaire.');
+    return fail('a substitute is also a starter.');
   }
 
   return { ok: true, teamName, teamKey: teamName.toLowerCase(), playerIds, subIds };
@@ -103,12 +103,12 @@ function parseRegistrationContent(content) {
 // Renvoie la raison du refus, ou null si l'équipe peut être validée.
 function conflictWith(candidate, validated) {
   if (validated.some((e) => e.team_key === candidate.team_key)) {
-    return `le nom d'équipe « ${candidate.team_name} » est déjà pris.`;
+    return `team name « ${candidate.team_name} » is already taken.`;
   }
   const used = new Set(validated.flatMap((e) => [...e.player_ids, ...e.sub_ids]));
   const mine = [...candidate.player_ids, ...candidate.sub_ids];
   const dup = mine.find((id) => used.has(id));
-  if (dup) return `le joueur <@${dup}> est déjà dans une équipe validée.`;
+  if (dup) return `player <@${dup}> is already in a validated team.`;
   return null;
 }
 
@@ -184,8 +184,8 @@ function buildEmbed({ title, status, lines, counts, image }) {
     .setDescription(lines.join('\n'))
     .setColor(COLORS[status] ?? COLORS.withdrawn)
     .addFields(
-      { name: '✅ Validées', value: `${counts.validated}/${TEAM_CAP}`, inline: true },
-      { name: '❌ Format non validé', value: String(counts.invalid), inline: true },
+      { name: '✅ Validated', value: `${counts.validated}/${TEAM_CAP}`, inline: true },
+      { name: '❌ Invalid format', value: String(counts.invalid), inline: true },
       { name: '⏳ Waitlist', value: String(counts.waitlist), inline: true }
     );
   if (image) embed.setImage(image);
@@ -193,8 +193,8 @@ function buildEmbed({ title, status, lines, counts, image }) {
 }
 
 function teamLines(row) {
-  const lines = [`**${row.team_name}**`, `Joueurs : ${pingLine(row.player_ids)}`];
-  if (row.sub_ids?.length) lines.push(`Remplaçants : ${pingLine(row.sub_ids)}`);
+  const lines = [`**${row.team_name}**`, `Players: ${pingLine(row.player_ids)}`];
+  if (row.sub_ids?.length) lines.push(`Subs: ${pingLine(row.sub_ids)}`);
   return lines;
 }
 
@@ -217,7 +217,7 @@ async function handleRegistrationMessage(message) {
     const firstLine = String(message.content ?? '').split(/\r?\n/)[0].trim().slice(0, TEAM_NAME_MAX);
     row = {
       ...base,
-      team_name: firstLine || '(sans nom)',
+      team_name: firstLine || '(no name)',
       team_key: '',
       player_ids: [],
       sub_ids: [],
@@ -252,15 +252,15 @@ async function handleRegistrationMessage(message) {
 
   const counts = countsOf(await listEntries(message.channelId));
   const titles = {
-    validated: '✅ Équipe validée',
-    waitlist: '⏳ Équipe en waitlist',
-    invalid: '❌ Format non validé'
+    validated: '✅ Team validated',
+    waitlist: '⏳ Team waitlisted',
+    invalid: '❌ Invalid format'
   };
   const lines = [...teamLines(row)];
   if (row.status === 'invalid') {
-    lines.push(`Raison : ${row.reason ?? 'format non respecté'}`);
+    lines.push(`Reason: ${row.reason ?? 'invalid format'}`);
   } else if (row.status === 'waitlist') {
-    lines.push(`Le salon est complet (${TEAM_CAP}/${TEAM_CAP}).`);
+    lines.push(`The channel is full (${TEAM_CAP}/${TEAM_CAP}).`);
   }
   await sendEmbed(channel, buildEmbed({
     title: titles[row.status],
@@ -326,14 +326,14 @@ async function handleRegistrationDelete(message) {
   const counts = countsOf(await listEntries(message.channelId));
   const withdrawn = data.status === 'validated';
   const lines = [...teamLines(data)];
-  if (withdrawn) lines.unshift(`L'équipe **${data.team_name}** s'est désistée.`);
-  else lines.unshift(`L'inscription de **${data.team_name}** a été supprimée.`);
+  if (withdrawn) lines.unshift(`Team **${data.team_name}** has withdrawn.`);
+  else lines.unshift(`The registration of **${data.team_name}** was removed.`);
   if (promoted) {
-    lines.push(`⬆️ **${promoted.team_name}** passe en validée (depuis la waitlist) : ${pingLine(promoted.player_ids)}`);
+    lines.push(`⬆️ **${promoted.team_name}** moves up from the waitlist to validated: ${pingLine(promoted.player_ids)}`);
   }
 
   await sendEmbed(channel, buildEmbed({
-    title: withdrawn ? '🚪 Désistement' : '🗑️ Inscription supprimée',
+    title: withdrawn ? '🚪 Withdrawal' : '🗑️ Registration removed',
     status: withdrawn ? 'withdrawn' : data.status,
     lines,
     counts,
