@@ -2617,7 +2617,11 @@ async function handleAdminSlashCommand(interaction) {
     return false;
   }
 
-  const hasPermission = hasPLAdminAccess(interaction);
+  // Rôle dédié : accès à /changecountry uniquement (les autres commandes restent réservées aux admins)
+  const COUNTRY_ONLY_ROLE_ID = '1236738451018223768';
+  const canChangeCountry =
+    command === 'changecountry' && Boolean(interaction.member?.roles?.cache?.has(COUNTRY_ONLY_ROLE_ID));
+  const hasPermission = hasPLAdminAccess(interaction) || canChangeCountry;
   if (!hasPermission && command !== 'counters') {
     await interaction.reply({
       content: localizeText({
