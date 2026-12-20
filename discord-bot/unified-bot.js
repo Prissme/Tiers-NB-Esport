@@ -55,6 +55,7 @@ const { initCountryRoles } = require('./country-roles');
 const { buildAdminSlashCommands } = require('./commands/admin-slash-commands');
 const { createTierAchievements } = require('./tier-achievements');
 const tournamentPoints = require('./tournament-points');
+const registration = require('./registration');
 const { sendWelcomeDM } = require('./welcome');
 const {
   buildSeasonStartEmbed,
@@ -2024,10 +2025,18 @@ function buildCheckTeamsPrompt(teams, tournamentName) {
     '',
     'Envoie-moi le bracket (image) et donne-moi UNIQUEMENT le JSON ci-dessous, sans calculer les points (le bot les calcule) :',
     '{"matches":[{"round":1,"team1":"Équipe A","team2":"Équipe B","sets":[2,0],"winner":"Équipe A"}]}',
-    '- round : 1 = Round 1 (8 matchs), 2 = Quarts (4), 3 = Demies (2), 4 = Finale (1). 15 matchs au total.',
-    '- sets : sets gagnés par team1 et team2 (ex. [2, 1]).',
-    '- team1, team2 et winner : noms EXACTS de la liste ci-dessus.',
-    '- Ne demande aucun score de rounds : il n\'est pas utilisé.'
+    '',
+    'Règles :',
+    '- Il faut exactement 16 matchs, avec ce nombre par round :',
+    '  round 1 = Round 1 (8 matchs), round 2 = Quarts (4), round 3 = Demies (2), round 4 = Finale (1), round 5 = Petite finale / 3e place (1).',
+    '- Le round 5 est obligatoire : les deux équipes de la petite finale sont les deux perdants des demies.',
+    '- 16 équipes distinctes au total, chacune présente au round 1. Une seule équipe ne perd jamais (le vainqueur de la finale).',
+    '- sets : [sets gagnés par team1, sets gagnés par team2], ex. [2, 1]. Une équipe sans score affiché a 0 set.',
+    '- winner doit être exactement team1 ou team2, et avoir strictement plus de sets que l\'autre.',
+    '- team1, team2 et winner : copie EXACTE des noms de la liste ci-dessus (mêmes espaces, majuscules et emojis).',
+    '- Si un nom du bracket ne figure pas dans la liste, ne l\'invente pas : demande-moi quel nom utiliser avant de répondre.',
+    '- Ne demande aucun score de rounds : il n\'est pas utilisé.',
+    '- Réponds uniquement avec l\'objet JSON, sans texte ni balise Markdown autour.'
   ].join('\n');
 }
 
@@ -2611,7 +2620,8 @@ async function handleAdminSlashCommand(interaction) {
       'enablepl',
       'applyresults',
       'checkteams',
-      'validatetournament'
+      'validatetournament',
+      'registration'
     ].includes(command)
   ) {
     return false;
@@ -2777,6 +2787,11 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'applyresults') {
     await handleApplyResultsSlash(interaction);
+    return true;
+  }
+
+  if (command === 'registration') {
+    await registration.handleRegistrationSlash(interaction);
     return true;
   }
 
@@ -10894,6 +10909,7 @@ async function onReady(readyClient) {
     ...(Array.isArray(tournamentPredictions.slashCommands) ? tournamentPredictions.slashCommands : []),
     ...(Array.isArray(bracketPredictions.slashCommands) ? bracketPredictions.slashCommands : []),
     ...(Array.isArray(prissPredictions.slashCommands) ? prissPredictions.slashCommands : []),
+    ...registration.slashCommands,
   ];
   log('[onReady] Enregistrement de ' + allCommands.length + ' slash commands...');
   const REGISTER_COMMANDS_TIMEOUT_MS = 60_000;
@@ -11385,6 +11401,7 @@ async function startUnifiedBot() {
   client.on(Events.InteractionCreate, handleInteraction);
   client.on(Events.Error, (err) => errorLog('Discord client error:', err));
   client.on(Events.Warn, (msg) => warn('Discord warning:', msg));
+  registration.attach({ client, supabase, log, warn, errorLog });
 
   try {
     await client.login(DISCORD_BOT_TOKEN);
