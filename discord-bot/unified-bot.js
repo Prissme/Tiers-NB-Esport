@@ -2621,7 +2621,8 @@ async function handleAdminSlashCommand(interaction) {
       'applyresults',
       'checkteams',
       'validatetournament',
-      'registration'
+      'registration',
+      'blacklist'
     ].includes(command)
   ) {
     return false;
@@ -2792,6 +2793,11 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'registration') {
     await registration.handleRegistrationSlash(interaction);
+    return true;
+  }
+
+  if (command === 'blacklist') {
+    await registration.handleBlacklistSlash(interaction);
     return true;
   }
 
