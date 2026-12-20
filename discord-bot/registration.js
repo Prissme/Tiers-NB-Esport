@@ -279,7 +279,7 @@ async function handleRegistrationMessage(message) {
     const entries = await listEntries(message.channelId);
     const validated = entries.filter((e) => e.status === 'validated');
     const candidate = { ...parsed, team_name: parsed.teamName, team_key: parsed.teamKey, player_ids: parsed.playerIds, sub_ids: parsed.subIds };
-    const conflict = conflictWith(candidate, validated);
+    const conflict = (await eligibilityIssue(parsed.playerIds, parsed.subIds)) ?? conflictWith(candidate, validated);
     let status;
     if (conflict) status = 'invalid';
     else if (validated.length < TEAM_CAP) status = 'validated';
@@ -332,7 +332,7 @@ async function promoteFromWaitlist(channel, channelId) {
 
   for (const candidate of waitlist) {
     if (validated.length >= TEAM_CAP) break;
-    const conflict = conflictWith(candidate, validated);
+    const conflict = (await eligibilityIssue(candidate.player_ids, candidate.sub_ids)) ?? conflictWith(candidate, validated);
     if (conflict) {
       await setEntryStatus(candidate.message_id, 'invalid', conflict);
       const msg = await fetchMessage(channel, candidate.message_id);
@@ -449,6 +449,144 @@ async function handleRegistrationSlash(interaction) {
   }
 }
 
+// ─── Blacklist & règle des 50 % ─────────────────────────────────────────────
+
+const TIER_RANK = { E: 0, D: 1, C: 2, B: 3, A: 4, S: 5 };
+const TIER_B_RANK = TIER_RANK.B;
+
+async function activeSeasonId() {
+  const { data, error } = await state.sb
+    .from('lfn_seasons')
+    .select('id')
+    .eq('status', 'active')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data?.id ?? null;
+}
+
+async function blacklistedDiscordIds(discordIds) {
+  if (!discordIds.length) return new Set();
+  const { data, error } = await state.sb
+    .from('registration_blacklist')
+    .select('discord_id')
+    .in('discord_id', discordIds);
+  if (error) throw error;
+  return new Set((data || []).map((row) => row.discord_id));
+}
+
+// Points et rang de tier de chaque joueur (discord_id) pour la saison active.
+async function seasonStatsByDiscordId(discordIds) {
+  const stats = new Map(discordIds.map((id) => [id, { points: 0, tierRank: 0 }]));
+  const seasonId = await activeSeasonId();
+  if (!seasonId || discordIds.length === 0) return { seasonId, stats };
+
+  const { data: players, error: playersError } = await state.sb
+    .from('players')
+    .select('id, discord_id')
+    .in('discord_id', discordIds);
+  if (playersError) throw playersError;
+
+  const playerToDiscord = new Map((players || []).map((p) => [p.id, p.discord_id]));
+  if (playerToDiscord.size === 0) return { seasonId, stats };
+
+  const { data: rows, error: rowsError } = await state.sb
+    .from('lfn_player_tier_points')
+    .select('player_id, points, tier')
+    .eq('season_id', seasonId)
+    .in('player_id', [...playerToDiscord.keys()]);
+  if (rowsError) throw rowsError;
+
+  for (const row of rows || []) {
+    const discordId = playerToDiscord.get(row.player_id);
+    if (!discordId) continue;
+    const letter = String(row.tier || '').replace(/^tier\s*/i, '').trim().toUpperCase();
+    stats.set(discordId, { points: Number(row.points) || 0, tierRank: TIER_RANK[letter] ?? 0 });
+  }
+  return { seasonId, stats };
+}
+
+// Renvoie la raison du refus, ou null si l'équipe est éligible.
+// playerIds = titulaires (règle des 50 %), subIds = remplaçants (blacklist seulement).
+async function eligibilityIssue(playerIds, subIds) {
+  const everyone = [...playerIds, ...subIds];
+  const blacklisted = await blacklistedDiscordIds(everyone);
+  const hit = everyone.find((id) => blacklisted.has(id));
+  if (hit) return `player <@${hit}> is blacklisted.`;
+
+  const { seasonId, stats } = await seasonStatsByDiscordId(playerIds);
+  if (!seasonId) {
+    state.warn('Registration: aucune saison active, règle des 50 % ignorée.');
+    return null;
+  }
+
+  // Joueur le plus haut : plus de points, à égalité le tier le plus élevé.
+  const top = playerIds.reduce((best, id) => {
+    const s = stats.get(id);
+    const b = stats.get(best);
+    if (s.points > b.points || (s.points === b.points && s.tierRank > b.tierRank)) return id;
+    return best;
+  }, playerIds[0]);
+  const topStats = stats.get(top);
+
+  // La règle ne s'applique que si le joueur le plus haut est Tier B ou plus.
+  if (topStats.tierRank < TIER_B_RANK) return null;
+
+  const low = playerIds.find((id) => id !== top && stats.get(id).points * 2 < topStats.points);
+  if (low) {
+    return `<@${low}> has less than 50% of the points of the top player <@${top}> (Tier B+).`;
+  }
+  return null;
+}
+
+// ─── Commande /blacklist ────────────────────────────────────────────────────
+
+async function handleBlacklistSlash(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
+    await interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
+    return;
+  }
+
+  await interaction.deferReply(ephemeral);
+  try {
+    const sub = interaction.options.getSubcommand();
+
+    if (sub === 'add') {
+      const user = interaction.options.getUser('player', true);
+      const reason = interaction.options.getString('reason');
+      const { error } = await state.sb.from('registration_blacklist').upsert(
+        { discord_id: user.id, added_by: interaction.user.id, reason: reason ?? null },
+        { onConflict: 'discord_id' }
+      );
+      if (error) throw error;
+      await interaction.editReply({ content: `✅ <@${user.id}> ajouté à la blacklist.`, allowedMentions: { parse: [] } });
+      return;
+    }
+
+    if (sub === 'remove') {
+      const user = interaction.options.getUser('player', true);
+      const { error } = await state.sb.from('registration_blacklist').delete().eq('discord_id', user.id);
+      if (error) throw error;
+      await interaction.editReply({ content: `✅ <@${user.id}> retiré de la blacklist.`, allowedMentions: { parse: [] } });
+      return;
+    }
+
+    const { data, error } = await state.sb
+      .from('registration_blacklist')
+      .select('discord_id, reason')
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    const lines = (data || []).map((row) => `• <@${row.discord_id}>${row.reason ? ` — ${row.reason}` : ''}`);
+    const content = lines.length ? lines.join('\n').slice(0, 1900) : 'La blacklist est vide.';
+    await interaction.editReply({ content, allowedMentions: { parse: [] } });
+  } catch (err) {
+    state.errorLog('/blacklist failed:', err);
+    await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}` });
+  }
+}
+
 // ─── Branchement ────────────────────────────────────────────────────────────
 
 function attach({ client, supabase, log, warn, errorLog }) {
@@ -487,6 +625,36 @@ const slashCommands = [
         required: true
       }
     ]
+  },
+  {
+    name: 'blacklist',
+    description: 'Gère la blacklist des inscriptions (joueurs interdits dans les équipes)',
+    dm_permission: false,
+    default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
+    options: [
+      {
+        name: 'add',
+        description: 'Ajoute un joueur à la blacklist',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          { name: 'player', description: 'Joueur à blacklister', type: ApplicationCommandOptionType.User, required: true },
+          { name: 'reason', description: 'Raison (facultatif)', type: ApplicationCommandOptionType.String, required: false }
+        ]
+      },
+      {
+        name: 'remove',
+        description: 'Retire un joueur de la blacklist',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          { name: 'player', description: 'Joueur à retirer', type: ApplicationCommandOptionType.User, required: true }
+        ]
+      },
+      {
+        name: 'list',
+        description: 'Affiche la blacklist',
+        type: ApplicationCommandOptionType.Subcommand
+      }
+    ]
   }
 ];
 
@@ -494,6 +662,8 @@ module.exports = {
   slashCommands,
   attach,
   handleRegistrationSlash,
+  handleBlacklistSlash,
+  eligibilityIssue,
   parseRegistrationContent,
   conflictWith,
   sendTemporary,
