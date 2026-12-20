@@ -339,7 +339,8 @@ function buildAdminSlashCommands({ localizeText, optionType, adminPermission }) 
       name: 'changecountry',
       description: localizeText({ fr: 'Changer le pays d’un joueur', en: 'Change a player country' }),
       dm_permission: false,
-      default_member_permissions: adminPermission,
+      // Visible pour tous : la permission est vérifiée dans le bot (admins + rôle dédié)
+      default_member_permissions: null,
       options: [
         {
           name: 'player',
