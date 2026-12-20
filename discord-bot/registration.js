@@ -16,6 +16,7 @@ const TEAM_CAP = 16;
 const MAIN_MIN = 3;
 const MAIN_MAX = 4;
 const TEAM_NAME_MAX = 40;
+const TEMP_MESSAGE_TTL_MS = 30_000;
 
 const EMOJI = { validated: '✅', invalid: '❌', waitlist: '⏳' };
 const ALL_STATUS_EMOJIS = Object.values(EMOJI);
@@ -115,9 +116,9 @@ function conflictWith(candidate, validated) {
 // ─── Supabase ───────────────────────────────────────────────────────────────
 
 async function loadActiveChannels() {
-  const { data, error } = await state.sb.from('registration_channels').select('channel_id, image_url');
+  const { data, error } = await state.sb.from('registration_channels').select('channel_id, image_url, counts_message_id');
   if (error) throw error;
-  state.activeChannels = new Map((data || []).map((row) => [row.channel_id, { image_url: row.image_url }]));
+  state.activeChannels = new Map((data || []).map((row) => [row.channel_id, { image_url: row.image_url, counts_message_id: row.counts_message_id }]));
 }
 
 async function listEntries(channelId) {
@@ -178,18 +179,68 @@ function pingLine(ids) {
   return ids.length ? ids.map((id) => `<@${id}>`).join(' ') : '—';
 }
 
-function buildEmbed({ title, status, lines, counts, image }) {
+function buildEmbed({ title, status, lines, image }) {
   const embed = new EmbedBuilder()
     .setTitle(title)
     .setDescription(lines.join('\n'))
-    .setColor(COLORS[status] ?? COLORS.withdrawn)
+    .setColor(COLORS[status] ?? COLORS.withdrawn);
+  if (image) embed.setImage(image);
+  return embed;
+}
+
+function buildCountsEmbed(counts, image) {
+  const embed = new EmbedBuilder()
+    .setTitle('📊 Registrations')
+    .setColor(0x5865f2)
     .addFields(
-      { name: '✅ Validated', value: `${counts.validated}/${TEAM_CAP}`, inline: true },
-      { name: '❌ Invalid format', value: String(counts.invalid), inline: true },
+      { name: '✅ Registered', value: `${counts.validated}/${TEAM_CAP}`, inline: true },
+      { name: '❌ Invalid', value: String(counts.invalid), inline: true },
       { name: '⏳ Waitlist', value: String(counts.waitlist), inline: true }
     );
   if (image) embed.setImage(image);
   return embed;
+}
+
+// Message temporaire : supprimé automatiquement après 30 secondes.
+async function sendTemporary(channel, embed) {
+  try {
+    const msg = await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    setTimeout(async () => {
+      try {
+        await msg.delete();
+      } catch (err) {
+        state.warn(`Registration: suppression du message temporaire ${msg.id} échouée:`, err?.code || err?.message || err);
+      }
+    }, TEMP_MESSAGE_TTL_MS);
+  } catch (err) {
+    state.warn('Registration: message temporaire impossible:', err?.message || err);
+  }
+}
+
+// Embed de compteurs : toujours le dernier message du bot, en bas du salon.
+async function refreshCounts(channel, channelId) {
+  const config = state.activeChannels.get(channelId);
+  if (!config) return;
+
+  const counts = countsOf(await listEntries(channelId));
+  const oldId = config.counts_message_id;
+  config.counts_message_id = null; // avant la suppression, pour ignorer son événement MessageDelete
+  if (oldId) {
+    const old = await fetchMessage(channel, oldId);
+    if (old) await old.delete().catch(() => {});
+  }
+
+  const msg = await channel.send({
+    embeds: [buildCountsEmbed(counts, config.image_url)],
+    allowedMentions: { parse: [] }
+  });
+  config.counts_message_id = msg.id;
+
+  const { error } = await state.sb
+    .from('registration_channels')
+    .update({ counts_message_id: msg.id })
+    .eq('channel_id', channelId);
+  if (error) state.warn('Registration: counts_message_id non sauvegardé:', error.message);
 }
 
 function teamLines(row) {
@@ -250,7 +301,6 @@ async function handleRegistrationMessage(message) {
 
   await setStatusReaction(message, row.status);
 
-  const counts = countsOf(await listEntries(message.channelId));
   const titles = {
     validated: '✅ Team validated',
     waitlist: '⏳ Team waitlisted',
@@ -262,13 +312,13 @@ async function handleRegistrationMessage(message) {
   } else if (row.status === 'waitlist') {
     lines.push(`The channel is full (${TEAM_CAP}/${TEAM_CAP}).`);
   }
-  await sendEmbed(channel, buildEmbed({
+  await sendTemporary(channel, buildEmbed({
     title: titles[row.status],
     status: row.status,
     lines,
-    counts,
     image: config.image_url
   }));
+  await refreshCounts(channel, message.channelId);
 }
 
 // ─── Suppression d'un message ───────────────────────────────────────────────
@@ -301,6 +351,13 @@ async function handleRegistrationDelete(message) {
   const config = state.activeChannels.get(message.channelId);
   if (!config) return;
 
+  if (config.counts_message_id === message.id) {
+    // Embed de compteurs supprimé à la main : on le reposte en bas du salon.
+    const channel = message.channel ?? (await state.client.channels.fetch(message.channelId).catch(() => null));
+    if (channel) await refreshCounts(channel, message.channelId);
+    return;
+  }
+
   const { data, error } = await state.sb
     .from('registration_entries')
     .select('*')
@@ -323,7 +380,6 @@ async function handleRegistrationDelete(message) {
     promoted = await promoteFromWaitlist(channel, message.channelId);
   }
 
-  const counts = countsOf(await listEntries(message.channelId));
   const withdrawn = data.status === 'validated';
   const lines = [...teamLines(data)];
   if (withdrawn) lines.unshift(`Team **${data.team_name}** has withdrawn.`);
@@ -332,13 +388,13 @@ async function handleRegistrationDelete(message) {
     lines.push(`⬆️ **${promoted.team_name}** moves up from the waitlist to validated: ${pingLine(promoted.player_ids)}`);
   }
 
-  await sendEmbed(channel, buildEmbed({
+  await sendTemporary(channel, buildEmbed({
     title: withdrawn ? '🚪 Withdrawal' : '🗑️ Registration removed',
     status: withdrawn ? 'withdrawn' : data.status,
     lines,
-    counts,
     image: config.image_url
   }));
+  await refreshCounts(channel, message.channelId);
 }
 
 // ─── File séquentielle par salon ────────────────────────────────────────────
@@ -380,7 +436,12 @@ async function handleRegistrationSlash(interaction) {
     );
     if (error) throw error;
 
-    state.activeChannels.set(interaction.channelId, { image_url: attachment.url });
+    const previous = state.activeChannels.get(interaction.channelId);
+    state.activeChannels.set(interaction.channelId, {
+      image_url: attachment.url,
+      counts_message_id: previous?.counts_message_id ?? null
+    });
+    await refreshCounts(interaction.channel, interaction.channelId);
     await interaction.editReply({ content: '✅ Inscriptions activées dans ce salon. (Image mise à jour si déjà active.)' });
   } catch (err) {
     state.errorLog('/registration failed:', err);
@@ -435,5 +496,6 @@ module.exports = {
   handleRegistrationSlash,
   parseRegistrationContent,
   conflictWith,
+  sendTemporary,
   TEAM_CAP
 };
