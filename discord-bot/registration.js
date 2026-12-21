@@ -24,6 +24,7 @@ const COLORS = { validated: 0x2ecc71, waitlist: 0xf1c40f, invalid: 0xe74c3c, wit
 
 const PING_ONLY_RE = /^(?:-\s+)?<@!?(\d{15,25})>$/;
 const SUB_RE = /^sub\s*:/i;
+const ROLE_RE = /^(?:-\s+)?(coach|manager|c|m)\s*:\s*(.*)$/i;
 
 const state = {
   client: null,
@@ -70,7 +71,22 @@ function parseRegistrationContent(content) {
   const playerIds = [];
   const subLines = [];
   let inSub = false;
+  let coachId = null;
+  let managerId = null;
   for (const line of lines.slice(1)) {
+    const roleMatch = line.match(ROLE_RE);
+    if (roleMatch) {
+      const ping = roleMatch[2].trim().match(/^<@!?(\d{15,25})>$/);
+      if (!ping) return fail(`line « ${line.slice(0, 50)} »: a coach/manager line must contain exactly one ping, e.g. « Coach: @name ».`);
+      if (/^(coach|c)$/i.test(roleMatch[1])) {
+        if (coachId) return fail('two coaches are listed.');
+        coachId = ping[1];
+      } else {
+        if (managerId) return fail('two managers are listed.');
+        managerId = ping[1];
+      }
+      continue;
+    }
     if (inSub || SUB_RE.test(line)) {
       inSub = true;
       subLines.push(line.replace(SUB_RE, ''));
@@ -94,20 +110,29 @@ function parseRegistrationContent(content) {
   if (subIds.some((id) => playerIds.includes(id))) {
     return fail('a substitute is also a starter.');
   }
+  if (coachId && coachId === managerId) return fail('the same player is coach and manager.');
+  const staffIds = [coachId, managerId].filter(Boolean);
+  if (staffIds.some((id) => playerIds.includes(id) || subIds.includes(id))) {
+    return fail('a coach or manager is also a player of the team.');
+  }
 
-  return { ok: true, teamName, teamKey: teamName.toLowerCase(), playerIds, subIds };
+  return { ok: true, teamName, teamKey: teamName.toLowerCase(), playerIds, subIds, coachId, managerId };
 }
 
 // ─── Conflits ───────────────────────────────────────────────────────────────
 
 // candidate : { team_name, team_key, player_ids, sub_ids }
 // Renvoie la raison du refus, ou null si l'équipe peut être validée.
+function staffOf(entry) {
+  return [entry.coach_id, entry.manager_id].filter(Boolean);
+}
+
 function conflictWith(candidate, validated) {
   if (validated.some((e) => e.team_key === candidate.team_key)) {
     return `team name « ${candidate.team_name} » is already taken.`;
   }
-  const used = new Set(validated.flatMap((e) => [...e.player_ids, ...e.sub_ids]));
-  const mine = [...candidate.player_ids, ...candidate.sub_ids];
+  const used = new Set(validated.flatMap((e) => [...e.player_ids, ...e.sub_ids, ...staffOf(e)]));
+  const mine = [...candidate.player_ids, ...candidate.sub_ids, ...staffOf(candidate)];
   const dup = mine.find((id) => used.has(id));
   if (dup) return `player <@${dup}> is already in a validated team.`;
   return null;
@@ -245,6 +270,8 @@ async function refreshCounts(channel, channelId) {
 
 function teamLines(row) {
   const lines = [`**${row.team_name}**`, `Players: ${pingLine(row.player_ids)}`];
+  if (row.coach_id) lines.push(`Coach: <@${row.coach_id}>`);
+  if (row.manager_id) lines.push(`Manager: <@${row.manager_id}>`);
   if (row.sub_ids?.length) lines.push(`Subs: ${pingLine(row.sub_ids)}`);
   return lines;
 }
@@ -278,8 +305,8 @@ async function handleRegistrationMessage(message) {
   } else {
     const entries = await listEntries(message.channelId);
     const validated = entries.filter((e) => e.status === 'validated');
-    const candidate = { ...parsed, team_name: parsed.teamName, team_key: parsed.teamKey, player_ids: parsed.playerIds, sub_ids: parsed.subIds };
-    const conflict = (await eligibilityIssue(parsed.playerIds, parsed.subIds)) ?? conflictWith(candidate, validated);
+    const candidate = { ...parsed, team_name: parsed.teamName, team_key: parsed.teamKey, player_ids: parsed.playerIds, sub_ids: parsed.subIds, coach_id: parsed.coachId, manager_id: parsed.managerId };
+    const conflict = (await eligibilityIssue(parsed.playerIds, parsed.subIds, [parsed.coachId, parsed.managerId].filter(Boolean))) ?? conflictWith(candidate, validated);
     let status;
     if (conflict) status = 'invalid';
     else if (validated.length < TEAM_CAP) status = 'validated';
@@ -291,6 +318,8 @@ async function handleRegistrationMessage(message) {
       team_key: parsed.teamKey,
       player_ids: parsed.playerIds,
       sub_ids: parsed.subIds,
+      coach_id: parsed.coachId ?? null,
+      manager_id: parsed.managerId ?? null,
       status,
       reason: conflict
     };
@@ -332,7 +361,7 @@ async function promoteFromWaitlist(channel, channelId) {
 
   for (const candidate of waitlist) {
     if (validated.length >= TEAM_CAP) break;
-    const conflict = (await eligibilityIssue(candidate.player_ids, candidate.sub_ids)) ?? conflictWith(candidate, validated);
+    const conflict = (await eligibilityIssue(candidate.player_ids, candidate.sub_ids, staffOf(candidate))) ?? conflictWith(candidate, validated);
     if (conflict) {
       await setEntryStatus(candidate.message_id, 'invalid', conflict);
       const msg = await fetchMessage(channel, candidate.message_id);
@@ -509,8 +538,8 @@ async function seasonStatsByDiscordId(discordIds) {
 
 // Renvoie la raison du refus, ou null si l'équipe est éligible.
 // playerIds = titulaires (règle des 50 %), subIds = remplaçants (blacklist seulement).
-async function eligibilityIssue(playerIds, subIds) {
-  const everyone = [...playerIds, ...subIds];
+async function eligibilityIssue(playerIds, subIds, staffIds = []) {
+  const everyone = [...playerIds, ...subIds, ...staffIds];
   const blacklisted = await blacklistedDiscordIds(everyone);
   const hit = everyone.find((id) => blacklisted.has(id));
   if (hit) return `player <@${hit}> is blacklisted.`;
@@ -667,5 +696,6 @@ module.exports = {
   parseRegistrationContent,
   conflictWith,
   sendTemporary,
+  staffOf,
   TEAM_CAP
 };
