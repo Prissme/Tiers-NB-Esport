@@ -4,6 +4,7 @@
 // Chaque message du salon activé est analysé ; l'état est stocké dans Supabase
 // (tables registration_channels et registration_entries) pour gérer les désistements.
 
+const roles = require('./roles');
 const {
   ApplicationCommandOptionType,
   EmbedBuilder,
@@ -25,6 +26,24 @@ const COLORS = { validated: 0x2ecc71, waitlist: 0xf1c40f, invalid: 0xe74c3c, wit
 const PING_ONLY_RE = /^(?:-\s+)?<@!?(\d{15,25})>$/;
 const SUB_RE = /^sub\s*:/i;
 const ROLE_RE = /^(?:-\s+)?(coach|manager|c|m)\s*:\s*(.*)$/i;
+
+async function applyTeamValidated(guild, row) {
+  if (!guild) return;
+  try {
+    await roles.onTeamValidated(guild, state.sb, row);
+  } catch (err) {
+    state.warn('Registration: rôles équipe impossibles:', err?.message || err);
+  }
+}
+
+async function applyTeamWithdrawn(guild, row) {
+  if (!guild) return;
+  try {
+    await roles.onTeamWithdrawn(guild, state.sb, row);
+  } catch (err) {
+    state.warn('Registration: suppression du rôle équipe impossible:', err?.message || err);
+  }
+}
 
 const state = {
   client: null,
@@ -327,6 +346,7 @@ async function handleRegistrationMessage(message) {
 
   const { error } = await state.sb.from('registration_entries').insert(row);
   if (error) throw error;
+  if (row.status === 'validated') await applyTeamValidated(message.guild, row);
 
   await setStatusReaction(message, row.status);
 
@@ -369,6 +389,7 @@ async function promoteFromWaitlist(channel, channelId) {
       continue;
     }
     await setEntryStatus(candidate.message_id, 'validated', null);
+    await applyTeamValidated(channel.guild, candidate);
     const msg = await fetchMessage(channel, candidate.message_id);
     if (msg) await setStatusReaction(msg, 'validated');
     return candidate;
@@ -403,6 +424,8 @@ async function handleRegistrationDelete(message) {
 
   const channel = message.channel ?? (await state.client.channels.fetch(message.channelId).catch(() => null));
   if (!channel) return;
+
+  if (data.status === 'validated') await applyTeamWithdrawn(channel.guild, data);
 
   let promoted = null;
   if (data.status === 'validated') {
@@ -616,6 +639,41 @@ async function handleBlacklistSlash(interaction) {
   }
 }
 
+// ─── Suppression en masse (purge / clear du salon) ──────────────────────────
+
+async function handleRegistrationBulkDelete(channel, messageIds) {
+  const config = state.activeChannels.get(channel.id);
+  if (!config) return;
+
+  const { data, error } = await state.sb
+    .from('registration_entries')
+    .select('*')
+    .in('message_id', messageIds);
+  if (error) throw error;
+
+  const counterDeleted = config.counts_message_id && messageIds.includes(config.counts_message_id);
+  if (counterDeleted) config.counts_message_id = null;
+  if ((data || []).length === 0 && !counterDeleted) return;
+
+  const { error: deleteError } = await state.sb
+    .from('registration_entries')
+    .delete()
+    .in('message_id', messageIds);
+  if (deleteError) throw deleteError;
+
+  // Chaque équipe validée supprimée libère une place : on promeut la waitlist en conséquence.
+  for (const row of (data || []).filter((e) => e.status === 'validated')) {
+    await applyTeamWithdrawn(channel.guild, row);
+  }
+  const freedSlots = (data || []).filter((e) => e.status === 'validated').length;
+  for (let i = 0; i < freedSlots; i++) {
+    const promoted = await promoteFromWaitlist(channel, channel.id);
+    if (!promoted) break;
+  }
+
+  await refreshCounts(channel, channel.id);
+}
+
 // ─── Branchement ────────────────────────────────────────────────────────────
 
 function attach({ client, supabase, log, warn, errorLog }) {
@@ -632,6 +690,11 @@ function attach({ client, supabase, log, warn, errorLog }) {
   client.on(Events.MessageCreate, (message) => {
     if (!message.guildId || message.author?.bot || !state.activeChannels.has(message.channelId)) return;
     enqueue(message.channelId, () => handleRegistrationMessage(message));
+  });
+
+  client.on(Events.MessageBulkDelete, (messages, channel) => {
+    if (!state.activeChannels.has(channel.id)) return;
+    enqueue(channel.id, () => handleRegistrationBulkDelete(channel, [...messages.keys()]));
   });
 
   client.on(Events.MessageDelete, (message) => {
@@ -697,5 +760,6 @@ module.exports = {
   conflictWith,
   sendTemporary,
   staffOf,
+  handleRegistrationBulkDelete,
   TEAM_CAP
 };
