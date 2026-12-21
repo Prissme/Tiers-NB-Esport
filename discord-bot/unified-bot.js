@@ -1652,14 +1652,26 @@ function parseResultsJson(text) {
   });
 }
 
+// Pings qui reçoivent les points de l'équipe : les 3 premiers joueurs + les lignes coach / manager.
+// Les lignes « Coach : » / « Manager : » (ou « C : » / « M : ») ne comptent pas dans les 3 joueurs.
+function teamPingIdsForPoints(msg) {
+  const isHuman = (id) => !msg.mentions.users.get(id)?.bot;
+  const lines = String(msg.content || '').split('\n');
+  const staffRe = /^\s*(?:-\s+)?(coach|manager|c|m)\s*:/i;
+  const mainText = lines.filter((line, i) => i === 0 || !staffRe.test(line)).join('\n');
+  const players = parseOrderedMentionIds(mainText).filter(isHuman).slice(0, TEAM_TIER_PING_LIMIT);
+  const staff = lines
+    .filter((line, i) => i > 0 && staffRe.test(line))
+    .flatMap((line) => parseOrderedMentionIds(line).filter(isHuman).slice(0, 1));
+  return [...players, ...staff.filter((id) => !players.includes(id))];
+}
+
 async function buildRegistrationTeamMap(channel, ignoreMessageId) {
   const messages = await fetchAllChannelMessagesChronological(channel);
   const map = new Map();
   for (const msg of messages) {
     if (msg.author.bot || msg.id === ignoreMessageId) continue;
-    const pingIds = parseOrderedMentionIds(msg.content)
-      .filter((id) => !msg.mentions.users.get(id)?.bot)
-      .slice(0, TEAM_TIER_PING_LIMIT);
+    const pingIds = teamPingIdsForPoints(msg);
     if (pingIds.length === 0) continue;
     map.set(teamLabelFromContent(msg.content).toLowerCase(), pingIds);
   }
