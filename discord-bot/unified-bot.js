@@ -56,6 +56,9 @@ const { buildAdminSlashCommands } = require('./commands/admin-slash-commands');
 const { createTierAchievements } = require('./tier-achievements');
 const tournamentPoints = require('./tournament-points');
 const registration = require('./registration');
+const prescup = require('./prescup');
+const testflow = require('./testflow');
+const roles = require('./roles');
 const { sendWelcomeDM } = require('./welcome');
 const {
   buildSeasonStartEmbed,
@@ -2634,7 +2637,9 @@ async function handleAdminSlashCommand(interaction) {
       'checkteams',
       'validatetournament',
       'registration',
-      'blacklist'
+      'blacklist',
+      'setup',
+      'testflow'
     ].includes(command)
   ) {
     return false;
@@ -2810,6 +2815,16 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'blacklist') {
     await registration.handleBlacklistSlash(interaction);
+    return true;
+  }
+
+  if (command === 'setup') {
+    await prescup.handleSetupSlash(interaction);
+    return true;
+  }
+
+  if (command === 'testflow') {
+    await testflow.handleTestflowSlash(interaction);
     return true;
   }
 
@@ -10928,6 +10943,8 @@ async function onReady(readyClient) {
     ...(Array.isArray(bracketPredictions.slashCommands) ? bracketPredictions.slashCommands : []),
     ...(Array.isArray(prissPredictions.slashCommands) ? prissPredictions.slashCommands : []),
     ...registration.slashCommands,
+    ...prescup.slashCommands,
+    ...testflow.slashCommands,
   ];
   log('[onReady] Enregistrement de ' + allCommands.length + ' slash commands...');
   const REGISTER_COMMANDS_TIMEOUT_MS = 60_000;
@@ -11420,6 +11437,9 @@ async function startUnifiedBot() {
   client.on(Events.Error, (err) => errorLog('Discord client error:', err));
   client.on(Events.Warn, (msg) => warn('Discord warning:', msg));
   registration.attach({ client, supabase, log, warn, errorLog });
+  prescup.attach({ client, supabase, log, warn, errorLog });
+  testflow.attach({ client, supabase, log, warn, errorLog });
+  roles.attachStartup(client, { log, warn });
 
   try {
     await client.login(DISCORD_BOT_TOKEN);
