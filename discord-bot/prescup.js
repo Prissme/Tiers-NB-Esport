@@ -1,0 +1,261 @@
+'use strict';
+
+// /setup prescup : fixe l'heure de début (heure belge) du tournoi quotidien.
+// 4 h avant le début, le bot ping le rôle « tournament ping » et poste le bracket
+// avec deux horodatages : maps (+2 h après l'annonce) et check-in (+3 h après l'annonce).
+
+const { findTournamentPingRole } = require('./roles');
+const { buildMapsMessage } = require('./maps');
+const {
+  ApplicationCommandOptionType,
+  EmbedBuilder,
+  MessageFlags,
+  PermissionsBitField
+} = require('discord.js');
+
+const TIMEZONE = 'Europe/Brussels';
+const ANNOUNCE_BEFORE_MS = 4 * 60 * 60 * 1000;
+const MAPS_AFTER_ANNOUNCE_MS = 2 * 60 * 60 * 1000;
+const CHECKIN_AFTER_ANNOUNCE_MS = 3 * 60 * 60 * 1000;
+const MAPS_BEFORE_MS = 2 * 60 * 60 * 1000;
+const TICK_MS = 60 * 1000;
+const PING_ROLE_NAME = 'tournament ping';
+
+const state = {
+  client: null,
+  sb: null,
+  log: () => {},
+  warn: () => {},
+  errorLog: () => {}
+};
+
+// ─── Fuseau horaire belge ───────────────────────────────────────────────────
+
+function brusselsParts(date) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: TIMEZONE,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+  const out = {};
+  for (const p of parts) out[p.type] = Number(p.value);
+  return out;
+}
+
+// Décalage (en minutes) entre UTC et l'heure belge à un instant donné.
+function brusselsOffsetMinutes(date) {
+  const p = brusselsParts(date);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
+  return Math.round((asUtc - Math.floor(date.getTime() / 1000) * 1000) / 60000);
+}
+
+// Convertit une date/heure belge (y, mois, jour, heure) en instant UTC.
+function brusselsToInstant(year, month, day, hour) {
+  const guess = Date.UTC(year, month - 1, day, hour, 0, 0);
+  const off1 = brusselsOffsetMinutes(new Date(guess));
+  const candidate = guess - off1 * 60000;
+  const off2 = brusselsOffsetMinutes(new Date(candidate));
+  return new Date(guess - off2 * 60000);
+}
+
+// Prochain H:00 belge strictement après « from ».
+function nextBrusselsStart(hour, from = new Date()) {
+  const p = brusselsParts(from);
+  const today = brusselsToInstant(p.year, p.month, p.day, hour);
+  if (today.getTime() > from.getTime()) return today;
+  const tomorrow = new Date(Date.UTC(p.year, p.month - 1, p.day + 1));
+  return brusselsToInstant(tomorrow.getUTCFullYear(), tomorrow.getUTCMonth() + 1, tomorrow.getUTCDate(), hour);
+}
+
+const unix = (date) => Math.floor(date.getTime() / 1000);
+
+// ─── Base ───────────────────────────────────────────────────────────────────
+
+async function listConfigs() {
+  const { data, error } = await state.sb.from('prescup_config').select('*');
+  if (error) throw error;
+  return data || [];
+}
+
+async function latestBracket(guildId) {
+  const { data, error } = await state.sb
+    .from('prescup_brackets')
+    .select('image_url, teams, created_at')
+    .eq('guild_id', guildId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data ?? null;
+}
+
+// ─── Annonce ────────────────────────────────────────────────────────────────
+
+async function announce(cfg, start) {
+  const guild = await state.client.guilds.fetch(cfg.guild_id);
+  const channel = await state.client.channels.fetch(cfg.channel_id);
+  const roles = await guild.roles.fetch();
+  const role = roles.find((r) => r.name === PING_ROLE_NAME) ?? null;
+  if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, annonce sans ping.`);
+
+  const bracket = await latestBracket(cfg.guild_id);
+  const mapsAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS + MAPS_AFTER_ANNOUNCE_MS);
+  const checkinAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS + CHECKIN_AFTER_ANNOUNCE_MS);
+
+  const embed = new EmbedBuilder()
+    .setTitle('🏆 Tournament bracket')
+    .setColor(0xffc440)
+    .setDescription(`The tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
+    .addFields(
+      { name: '🗺️ Maps', value: `<t:${unix(mapsAt)}:t> (<t:${unix(mapsAt)}:R>)`, inline: true },
+      { name: '✅ Check-in', value: `<t:${unix(checkinAt)}:t> (<t:${unix(checkinAt)}:R>)`, inline: true }
+    );
+  if (bracket?.image_url) embed.setImage(bracket.image_url);
+
+  await channel.send({
+    content: role ? `<@&${role.id}>` : null,
+    embeds: [embed],
+    allowedMentions: { roles: role ? [role.id] : [] }
+  });
+  state.log(`[Prescup] Annonce envoyée pour ${start.toISOString()} (guild ${cfg.guild_id}).`);
+}
+
+async function postMaps(cfg) {
+  const guild = await state.client.guilds.fetch(cfg.guild_id);
+  const channel = await state.client.channels.fetch(cfg.channel_id);
+  const role = await findTournamentPingRole(guild);
+  if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, maps sans ping.`);
+  const msg = await channel.send({
+    content: buildMapsMessage(role?.id),
+    allowedMentions: { roles: role ? [role.id] : [] }
+  });
+  await msg.react('✅').catch((err) => state.warn('Prescup: réaction ✅ impossible:', err?.message || err));
+  state.log(`[Prescup] Maps envoyées (guild ${cfg.guild_id}).`);
+}
+
+// Un tick par minute. Chaque étape ne part qu'une fois par tournoi :
+//   S-4h : bracket + ping, S-2h : maps + ping.
+async function tick() {
+  const now = new Date();
+  for (const cfg of await listConfigs()) {
+    try {
+      const start = nextBrusselsStart(cfg.start_hour, now);
+      const sameStart = (value) => value && new Date(value).getTime() === start.getTime();
+
+      const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
+      if (now >= announceAt && new Date(cfg.setup_at) <= announceAt && !sameStart(cfg.last_announced_start)) {
+        await announce(cfg, start);
+        const { error } = await state.sb.from('prescup_config').update({ last_announced_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
+        if (error) throw error;
+      }
+
+      const mapsAt = new Date(start.getTime() - MAPS_BEFORE_MS);
+      if (now >= mapsAt && new Date(cfg.setup_at) <= mapsAt && !sameStart(cfg.last_maps_start)) {
+        await postMaps(cfg);
+        const { error } = await state.sb.from('prescup_config').update({ last_maps_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
+        if (error) throw error;
+      }
+    } catch (err) {
+      state.errorLog('Prescup tick failed:', err?.message || err);
+    }
+  }
+}
+
+// ─── Commande /setup prescup ────────────────────────────────────────────────
+
+async function handleSetupSlash(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild)) {
+    await interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
+    return;
+  }
+
+  const sub = interaction.options.getSubcommand();
+  if (sub !== 'prescup') {
+    await interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
+    return;
+  }
+
+  const hour = interaction.options.getInteger('hour', true);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    await interaction.reply({ content: '❌ L\'heure doit être un entier entre 0 et 23 (heure belge).', ...ephemeral });
+    return;
+  }
+
+  await interaction.deferReply(ephemeral);
+  try {
+    const { error } = await state.sb.from('prescup_config').upsert(
+      {
+        guild_id: interaction.guildId,
+        channel_id: interaction.channelId,
+        start_hour: hour,
+        setup_at: new Date().toISOString(),
+        last_announced_start: null,
+        last_maps_start: null
+      },
+      { onConflict: 'guild_id' }
+    );
+    if (error) throw error;
+
+    const start = nextBrusselsStart(hour, new Date());
+    const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
+    await interaction.editReply({
+      content:
+        `✅ Prescup réglé sur ${String(hour).padStart(2, '0')}:00 (heure belge) dans ce salon.\n` +
+        `Prochain tournoi : <t:${unix(start)}:F>\n` +
+        `Annonce (ping + bracket) : <t:${unix(announceAt)}:F>`
+    });
+  } catch (err) {
+    state.errorLog('/setup prescup failed:', err);
+    await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}` });
+  }
+}
+
+// ─── Branchement ────────────────────────────────────────────────────────────
+
+function attach({ client, supabase, log, warn, errorLog }) {
+  state.client = client;
+  state.sb = supabase;
+  state.log = log || state.log;
+  state.warn = warn || state.warn;
+  state.errorLog = errorLog || state.errorLog;
+
+  const timer = setInterval(() => { tick().catch((err) => state.errorLog('Prescup tick:', err?.message || err)); }, TICK_MS);
+  if (timer.unref) timer.unref();
+  state.log('[Prescup] Planificateur démarré.');
+}
+
+const slashCommands = [
+  {
+    name: 'setup',
+    description: 'Configure les paramètres du tournoi',
+    dm_permission: false,
+    default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
+    options: [
+      {
+        name: 'prescup',
+        description: 'Règle l\'heure du Daily PrissCup dans ce salon (heure belge)',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'hour',
+            description: 'Heure de début en heure belge, entre 0 et 23 (ex. 20 pour 20h)',
+            type: ApplicationCommandOptionType.Integer,
+            required: true,
+            min_value: 0,
+            max_value: 23
+          }
+        ]
+      }
+    ]
+  }
+];
+
+module.exports = {
+  slashCommands,
+  attach,
+  handleSetupSlash,
+  nextBrusselsStart,
+  brusselsToInstant
+};
