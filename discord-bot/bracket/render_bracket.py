@@ -3,7 +3,12 @@ import sys, json
 from PIL import Image, ImageDraw, ImageFont
 
 import os
-FONT_REG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "OpenSans.ttf")
+FONT_CANDIDATES = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "OpenSans.ttf"),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
 W, H = 1600, 1120
 BOX_W, ROW_H = 300, 38
 BOX_H = ROW_H * 2
@@ -18,15 +23,23 @@ DIM = (150, 155, 175)
 ACCENT = (255, 196, 64)
 
 def font(size):
-    f = ImageFont.truetype(FONT_REG, size)
-    axes = f.get_variation_axes()
-    values = []
-    for axis in axes:
-        name = axis.get("name", b"")
-        name = name.decode() if isinstance(name, bytes) else str(name)
-        values.append(700 if "eight" in name else axis["default"])
-    f.set_variation_by_axes(values)
-    return f
+    for path in FONT_CANDIDATES:
+        if not os.path.isfile(path):
+            continue
+        try:
+            f = ImageFont.truetype(path, size)
+        except OSError:
+            continue
+        axes = f.get_variation_axes() if hasattr(f, "get_variation_axes") else []
+        if axes:
+            values = []
+            for axis in axes:
+                name = axis.get("name", b"")
+                name = name.decode() if isinstance(name, bytes) else str(name)
+                values.append(700 if "eight" in name else axis["default"])
+            f.set_variation_by_axes(values)
+        return f
+    raise RuntimeError("Aucune police trouvée. Chemins testés : " + ", ".join(FONT_CANDIDATES))
 
 def fit(draw, text, f, max_w):
     if draw.textlength(text, font=f) <= max_w:
