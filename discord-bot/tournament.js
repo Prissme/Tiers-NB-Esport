@@ -28,6 +28,7 @@ const { announcementImage } = require('./prescup');
 const TICK_MS = 60 * 1000;
 const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
 const CHECKIN_CLOSE_BEFORE_MS = 5 * 60 * 1000;
+const CHECKIN_OPEN_MS = 55 * 60 * 1000;
 const CHECK = '✅';
 const ROUND_NAMES = { 1: 'round 1', 2: 'quarters', 3: 'semis', 4: 'final', 5: 'third place' };
 const ROUND_SIZES = { 1: 8, 2: 4, 3: 2, 4: 1, 5: 1 };
@@ -262,9 +263,10 @@ async function openCheckin(guild, st) {
   const channel = await state.client.channels.fetch(st.channel_id);
   const test = isTestState(st);
   const role = await findTournamentPingRole(guild);
-  const start = new Date(st.start_at);
-  const closeAt = new Date(start.getTime() - CHECKIN_CLOSE_BEFORE_MS);
-  const embed = checkinEmbed(closeAt);
+  // Le check-in se ferme 55 min après son ouverture (réel comme test).
+  const openedAt = new Date();
+  const closeAt = new Date(openedAt.getTime() + CHECKIN_OPEN_MS);
+  const embed = checkinEmbed(closeAt, openedAt);
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await channel.send({
@@ -274,7 +276,7 @@ async function openCheckin(guild, st) {
     allowedMentions: { roles: !test && role ? [role.id] : [] }
   });
   await msg.react(CHECK);
-  await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id });
+  await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id, checkin_opened_at: openedAt.toISOString() });
 }
 
 async function checkedInUserIds(channel, messageId) {
@@ -430,11 +432,11 @@ async function markPinged(match) {
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
-async function startTournament(guild, st) {
+async function startTournament(guild, st, channelOverride = null) {
   await setState(st.guild_id, { status: 'live' });
   const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && !m.pinged);
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
-  const channel = await tournamentChannel(guild, st);
+  const channel = channelOverride ?? (await tournamentChannel(guild, st));
   for (const match of round1) {
     await sendMatchLaunch(channel, guild, match, members, isTestState(st));
     await markPinged(match);
@@ -575,8 +577,13 @@ async function handleScoreSets(interaction) {
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
   await recordResult(interaction.guild, st, match, winnerSide, score);
   const channel = await tournamentChannel(interaction.guild, st);
+  const winnerName = match[`${winnerSide}_name`].toUpperCase();
+  const loserName = match[`${loserSide}_name`].toUpperCase();
   await channel.send({
-    content: `✅ **${match[`${winnerSide}_name`]}** beats **${match[`${loserSide}_name`]}** ${score} (${ROUND_NAMES[match.round]})`,
+    embeds: [new EmbedBuilder()
+      .setTitle(`RESULT · ${ROUND_NAMES[match.round].toUpperCase()}`)
+      .setColor(0x2ecc71)
+      .setDescription(`# ${winnerName} WINS ${score}\n## vs ${loserName}`)],
     allowedMentions: { parse: [] }
   });
   await interaction.editReply({ content: `✅ Résultat enregistré : ${match[`${winnerSide}_name`]} ${score}.`, components: [] });
@@ -595,22 +602,37 @@ async function handleDodgeSelect(interaction) {
   const winnerSide = side === 'a' ? 'b' : 'a';
   await recordResult(interaction.guild, st, match, winnerSide);
   const channel = await tournamentChannel(interaction.guild, st);
-  await channel.send({ content: `⚠️ **${match[`${side}_name`]}** forfeits. **${match[`${winnerSide}_name`]}** advances.`, allowedMentions: { parse: [] } });
+  const loserName = match[`${side}_name`].toUpperCase();
+  const winnerName = match[`${winnerSide}_name`].toUpperCase();
+  await channel.send({
+    embeds: [new EmbedBuilder()
+      .setTitle(`FORFEIT · ${ROUND_NAMES[match.round].toUpperCase()}`)
+      .setColor(0xe74c3c)
+      .setDescription(`# ${loserName} FORFEITS\n## ${winnerName} ADVANCES`)],
+    allowedMentions: { parse: [] }
+  });
   await interaction.editReply({ content: '✅ Résultat enregistré.', components: [] });
 }
 
 // ─── Tick (planificateur) ───────────────────────────────────────────────────
 
 async function tick() {
-  const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['draft', 'checkin', 'closed']).not('guild_id', 'like', 'test:%');
+  const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['draft', 'checkin', 'closed']);
   if (error) throw error;
   const now = Date.now();
   for (const st of states || []) {
     try {
-      const guild = await state.client.guilds.fetch(st.guild_id);
+      const test = isTestState(st);
+      const guild = await state.client.guilds.fetch(st.guild_id.replace(TEST_PREFIX, ''));
       const start = new Date(st.start_at).getTime();
+      const openedAt = st.checkin_opened_at ? new Date(st.checkin_opened_at).getTime() : null;
+      // Test : seule la fermeture automatique du check-in (55 min) est planifiée.
+      if (test) {
+        if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
+        continue;
+      }
       if (st.status === 'draft' && now >= start - CHECKIN_BEFORE_MS) await openCheckin(guild, st);
-      else if (st.status === 'checkin' && now >= start - CHECKIN_CLOSE_BEFORE_MS) await closeCheckin(guild, st);
+      else if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
       else if (st.status === 'closed' && now >= start) await startTournament(guild, await getState(st.guild_id));
     } catch (err) {
       state.errorLog('Tournament tick failed:', err?.message || err);
@@ -650,7 +672,7 @@ function chatWelcomeEmbed() {
   return new EmbedBuilder()
     .setTitle('ARE YOU READY?')
     .setDescription('<:info:1584843422102065162> Starting soon!')
-    .setColor(0x2b5cff);
+    .setColor(0xe74c3c);
 }
 
 async function hasTournament(guildId) {
@@ -705,7 +727,7 @@ async function testStep(step, channel) {
   if (step === 'checkin') return openCheckin(guild, st);
   if (step === 'close') return closeCheckin(guild, st);
   if (step === 'chat') return createChatChannel(guild, st, await state.client.channels.fetch(await registrationChannelId(guild.id)).catch(() => null));
-  if (step === 'round1') return startTournament(guild, st);
+  if (step === 'round1') return startTournament(guild, st, channel);
   throw new Error('Étape inconnue.');
 }
 
