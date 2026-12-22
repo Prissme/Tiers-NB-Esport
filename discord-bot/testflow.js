@@ -60,7 +60,7 @@ async function runBracket(channel) {
   if (!(await tournament.testExists(guild.id))) await tournament.createTestTournament(guild, channel);
   const png = await tournament.testBracketPng(guild.id);
   const embed = new EmbedBuilder()
-    .setTitle(`${MAP_ICON} PRISSCUP BRACKET`)
+    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(0x2b5cff)
     .setImage('attachment://bracket.png');
   await channel.send({
