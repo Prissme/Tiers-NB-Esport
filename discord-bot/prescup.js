@@ -19,6 +19,8 @@ const ANNOUNCE_BEFORE_MS = 4 * 60 * 60 * 1000;
 const MAPS_AFTER_ANNOUNCE_MS = 2 * 60 * 60 * 1000;
 const CHECKIN_AFTER_ANNOUNCE_MS = 3 * 60 * 60 * 1000;
 const MAPS_BEFORE_MS = 2 * 60 * 60 * 1000;
+const MAPS_BEFORE_MS_AFTER_POST = 2 * 60 * 60 * 1000;
+const CHECKIN_AFTER_POST_MS = 3 * 60 * 60 * 1000;
 const TICK_MS = 60 * 1000;
 const PING_ROLE_NAME = 'tournament ping';
 
@@ -93,6 +95,25 @@ async function latestBracket(guildId) {
 
 // ─── Annonce ────────────────────────────────────────────────────────────────
 
+// Champs horaires de l'annonce du bracket : maps à H-2, check-in à H-1 (par rapport au début).
+// Champs de l'embed bracket : maps 2 h après la publication, check-in 3 h après.
+function scheduleFields(postedAt = new Date()) {
+  const mapsAt = new Date(postedAt.getTime() + MAPS_BEFORE_MS_AFTER_POST);
+  const checkinAt = new Date(postedAt.getTime() + CHECKIN_AFTER_POST_MS);
+  return [
+    { name: '<:map_maker_icon:1584852221642805359> Maps sent', value: `<t:${unix(mapsAt)}:R> (<t:${unix(mapsAt)}:t>)`, inline: true },
+    { name: '<:icon_quest:1584856936871108631> Check-in starts', value: `<t:${unix(checkinAt)}:R> (<t:${unix(checkinAt)}:t>)`, inline: true }
+  ];
+}
+
+// Heure de début du prochain tournoi (d'après /setup prescup), ou dans 4 h si pas configuré.
+async function nextStartFor(guildId) {
+  const { data, error } = await state.sb.from('prescup_config').select('start_hour').eq('guild_id', guildId).maybeSingle();
+  if (error) throw error;
+  if (!data) return new Date(Date.now() + 4 * 60 * 60 * 1000);
+  return nextBrusselsStart(data.start_hour, new Date());
+}
+
 async function announce(cfg, start) {
   const guild = await state.client.guilds.fetch(cfg.guild_id);
   const channel = await state.client.channels.fetch(cfg.channel_id);
@@ -101,17 +122,12 @@ async function announce(cfg, start) {
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, annonce sans ping.`);
 
   const bracket = await latestBracket(cfg.guild_id);
-  const mapsAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS + MAPS_AFTER_ANNOUNCE_MS);
-  const checkinAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS + CHECKIN_AFTER_ANNOUNCE_MS);
 
   const embed = new EmbedBuilder()
     .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(0xffc440)
     .setDescription(`The tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
-    .addFields(
-      { name: '🗺️ Maps', value: `<t:${unix(mapsAt)}:t> (<t:${unix(mapsAt)}:R>)`, inline: true },
-      { name: '✅ Check-in', value: `<t:${unix(checkinAt)}:t> (<t:${unix(checkinAt)}:R>)`, inline: true }
-    );
+    .addFields(scheduleFields(new Date()));
   const files = [];
   if (bracket?.image_base64) {
     files.push(new AttachmentBuilder(Buffer.from(bracket.image_base64, 'base64'), { name: 'bracket.png' }));
@@ -310,5 +326,7 @@ module.exports = {
   handleSetupSlash,
   nextBrusselsStart,
   brusselsToInstant,
-  announcementImage
+  announcementImage,
+  scheduleFields,
+  nextStartFor
 };
