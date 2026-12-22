@@ -12,7 +12,7 @@ const {
   PermissionsBitField
 } = require('discord.js');
 const { buildMapsPayload } = require('./maps');
-const { announcementImage, scheduleFields, nextStartFor } = require('./prescup');
+const { announcementImage, scheduleFields, nextStartFor, bracketSize } = require('./prescup');
 const tournament = require('./tournament');
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
@@ -25,9 +25,10 @@ const STEPS = [
   { id: 'checkin', label: 'Check-in (S-1h)', detail: 'Ouvre le check-in avec ping du rôle tournament ping' },
   { id: 'close', label: 'Fermer le check-in', detail: 'Ferme le check-in (aucune équipe retirée en test)' },
   { id: 'chat', label: 'Tournament Chat (S-5 min)', detail: 'Crée le salon tournament-chat' },
-  { id: 'round1', label: 'Lancement du round 1', detail: 'Pings et embeds des 8 matchs du round 1' },
+  { id: 'round1', label: 'Lancement du round 1', detail: 'Pings et embeds des matchs du premier round' },
   { id: 'dodge', label: '/report dodge', detail: 'Forfait sur le tournoi de test : fait avancer le bracket' },
   { id: 'score', label: '/report score', detail: 'Résultat 2-0 / 2-1 sur le tournoi de test : fait avancer le bracket' },
+  { id: 'results', label: 'Annonce des résultats', detail: 'Poste l\'annonce 🏆 / 🥈 ici, sans ping réel et sans changer le numéro d\'édition' },
   { id: 'reset', label: 'Reset tournoi de test', detail: 'Supprime le tournoi de test (le vrai tournoi n\'est jamais touché)' }
 ];
 
@@ -65,7 +66,7 @@ async function runBracket(channel) {
   const embed = new EmbedBuilder()
     .setColor(0x2b5cff)
     .setDescription(`# PRISSCUP BRACKET <:info:1584843422102065162>\nThe tournament starts <t:${startUnix}:t> (<t:${startUnix}:R>).`)
-    .addFields(scheduleFields(new Date()))
+    .addFields(scheduleFields(start))
     .setImage('attachment://bracket.png');
   await channel.send({
     content: '||@tournament ping||', // texte seul en test
@@ -77,7 +78,7 @@ async function runBracket(channel) {
 
 async function runMaps(channel) {
   const image = await announcementImage(channel.guild.id);
-  const payload = buildMapsPayload(null, image.imageRef);
+  const payload = buildMapsPayload(null, image.imageRef, new Date(), await bracketSize(channel.guild.id));
   const msg = await channel.send({
     content: '||@tournament ping||', // texte seulement : pas de vrai ping en test
     embeds: payload.embeds,
@@ -116,7 +117,7 @@ async function handleButton(interaction) {
     else {
       const sent = await tournament.testStep(step, interaction.channel);
       if (step === 'round1' && sent === 0) {
-        await interaction.editReply({ content: '⚠️ Aucun match à lancer : le tournoi de test n\'a pas 16 équipes ou n\'a pas été créé.' });
+        await interaction.editReply({ content: '⚠️ Aucun match à lancer : le tournoi de test n\'est pas complet ou n\'a pas été créé.' });
         return;
       }
     }
