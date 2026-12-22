@@ -58,6 +58,7 @@ const tournamentPoints = require('./tournament-points');
 const registration = require('./registration');
 const prescup = require('./prescup');
 const testflow = require('./testflow');
+const tournament = require('./tournament');
 const roles = require('./roles');
 const { sendWelcomeDM } = require('./welcome');
 const {
@@ -2639,7 +2640,9 @@ async function handleAdminSlashCommand(interaction) {
       'registration',
       'blacklist',
       'setup',
-      'testflow'
+      'testflow',
+      'start',
+      'report'
     ].includes(command)
   ) {
     return false;
@@ -2825,6 +2828,16 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'testflow') {
     await testflow.handleTestflowSlash(interaction);
+    return true;
+  }
+
+  if (command === 'start') {
+    await tournament.handleStartSlash(interaction);
+    return true;
+  }
+
+  if (command === 'report') {
+    await tournament.handleReportSlash(interaction);
     return true;
   }
 
@@ -10945,6 +10958,7 @@ async function onReady(readyClient) {
     ...registration.slashCommands,
     ...prescup.slashCommands,
     ...testflow.slashCommands,
+    ...tournament.slashCommands,
   ];
   log('[onReady] Enregistrement de ' + allCommands.length + ' slash commands...');
   const REGISTER_COMMANDS_TIMEOUT_MS = 60_000;
@@ -11439,6 +11453,7 @@ async function startUnifiedBot() {
   registration.attach({ client, supabase, log, warn, errorLog });
   prescup.attach({ client, supabase, log, warn, errorLog });
   testflow.attach({ client, supabase, log, warn, errorLog });
+  tournament.attach({ client, supabase, log, warn, errorLog });
   roles.attachStartup(client, { log, warn });
 
   try {
