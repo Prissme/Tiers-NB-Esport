@@ -3,7 +3,8 @@
 // Tournoi officiel : tirage (/start bracket), check-in (S-1h), fermeture (S-5 min) avec remplacement
 // des absents, salon Tournament Chat, lancement (round 1), résultats par dodge (/report dodge).
 //
-// Sécurité : seuls les rôles d'équipe enregistrés (team_roles) et « tournament ping » sont mentionnés.
+// Sécurité : seuls les rôles d'équipe enregistrés (team_roles), « tournament ping » et, pour l'annonce
+// des résultats, les rôles « competitive » et « daily prisscup » sont mentionnés.
 // Un no-show ne supprime que son rôle d'équipe. Aucun message n'est envoyé à @everyone.
 
 const {
@@ -22,9 +23,9 @@ const {
   StringSelectMenuOptionBuilder
 } = require('discord.js');
 const { renderBracketPng, renderBracketFromMatches } = require('./bracket/bracket');
-const { roundMapsField } = require('./maps');
+const { roundMapsField, FIRST_ROUND } = require('./maps');
 const { findTournamentPingRole, onTeamWithdrawn } = require('./roles');
-const { nextBrusselsStart } = require('./prescup');
+const { nextBrusselsStart, announce, bracketSize } = require('./prescup');
 const registration = require('./registration');
 const { announcementImage } = require('./prescup');
 
@@ -33,8 +34,33 @@ const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
 const CHECKIN_CLOSE_BEFORE_MS = 5 * 60 * 1000;
 const CHECKIN_OPEN_MS = 55 * 60 * 1000;
 const CHECK = '✅';
-const ROUND_NAMES = { 1: 'round 1', 2: 'quarters', 3: 'semis', 4: 'final', 5: 'third place' };
-const ROUND_SIZES = { 1: 8, 2: 4, 3: 2, 4: 1, 5: 1 };
+// Rounds numérotés par stade : la finale est toujours 4, la petite finale 5.
+// 32 équipes commencent au round 0, 16 au round 1, 8 au round 2, 4 au round 3.
+const ROUND_NAMES = { 0: 'round 1', 1: 'round 1', 2: 'quarters', 3: 'semis', 4: 'final', 5: 'third place' };
+const ROUND_SIZES = { 0: 16, 1: 8, 2: 4, 3: 2, 4: 1, 5: 1 };
+
+const sizeOf = (matches) => (matches.some((m) => m.round === 0) ? 32 : 16);
+const roundName = (round, size) => (size === 32 && round === 1 ? 'round 2' : ROUND_NAMES[round]);
+const firstRoundOf = (matches) => Math.min(...matches.map((m) => m.round));
+
+// teams = liste déjà mélangée ({ team_key, team_name }) ; renvoie toutes les lignes de matchs.
+function buildMatchRows(scope, teams) {
+  const first = FIRST_ROUND[teams.length];
+  const rows = [];
+  for (let round = first; round <= 5; round++) {
+    for (let idx = 0; idx < ROUND_SIZES[round]; idx++) {
+      const a = round === first ? teams[2 * idx] : null;
+      const b = round === first ? teams[2 * idx + 1] : null;
+      rows.push({
+        guild_id: scope, round, idx,
+        a_key: a?.team_key ?? null, a_name: a?.team_name ?? null,
+        b_key: b?.team_key ?? null, b_name: b?.team_name ?? null,
+        status: 'pending', pinged: false
+      });
+    }
+  }
+  return rows;
+}
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
 
@@ -76,12 +102,13 @@ async function resetTestTournament(guildId) {
   if (sErr) throw sErr;
 }
 
-// Crée un tournoi de test : équipes validées réelles d'abord, puis « Team filler » jusqu'à 16.
+// Crée un tournoi de test : équipes validées réelles d'abord, puis « Team filler » jusqu'au max.
 async function createTestTournament(guild, channel) {
   const scope = testScope(guild.id);
   await state.sb.from('tournament_matches').delete().eq('guild_id', scope);
   await state.sb.from('tournament_state').delete().eq('guild_id', scope);
 
+  const size = await bracketSize(guild.id);
   const regChannel = await registrationChannelId(guild.id);
   let real = [];
   if (regChannel) {
@@ -91,27 +118,15 @@ async function createTestTournament(guild, channel) {
       .eq('channel_id', regChannel)
       .eq('status', 'validated')
       .order('created_at', { ascending: true })
-      .limit(16);
+      .limit(size);
     if (error) throw error;
     real = data || [];
   }
-  const teams = real.map((r) => ({ key: r.team_key, name: r.team_name }));
-  for (let i = teams.length; i < 16; i++) teams.push({ key: `filler-${i}`, name: `Team filler ${i + 1}` });
+  const teams = [...real];
+  for (let i = teams.length; i < size; i++) teams.push({ team_key: `filler-${i}`, team_name: `Team filler ${i + 1}` });
   teams.sort(() => Math.random() - 0.5);
 
-  const rows = [];
-  for (let round = 1; round <= 5; round++) {
-    for (let idx = 0; idx < ROUND_SIZES[round]; idx++) {
-      const a = round === 1 ? teams[2 * idx] : null;
-      const b = round === 1 ? teams[2 * idx + 1] : null;
-      rows.push({
-        guild_id: scope, round, idx,
-        a_key: a?.key ?? null, a_name: a?.name ?? null,
-        b_key: b?.key ?? null, b_name: b?.name ?? null,
-        status: 'pending', pinged: false
-      });
-    }
-  }
+  const rows = buildMatchRows(scope, teams);
   const { error: mErr } = await state.sb.from('tournament_matches').insert(rows);
   if (mErr) throw mErr;
   const { error: sErr } = await state.sb.from('tournament_state').insert({
@@ -189,20 +204,28 @@ async function tournamentChannel(guild, st) {
 
 // ─── Tirage : /start bracket ────────────────────────────────────────────────
 
-async function drawBracket(guild, channelId) {
+async function drawBracket(guild) {
   const current = await getState(guild.id);
   if (current && ['checkin', 'closed', 'live'].includes(current.status)) {
     throw new Error('Un tournoi est déjà en cours sur ce serveur : pas de nouveau tirage.');
   }
   const regChannel = await registrationChannelId(guild.id);
   if (!regChannel) throw new Error('Aucun salon d\'inscription configuré (/registration).');
+  const prescup = await state.sb.from('prescup_config').select('*').eq('guild_id', guild.id).maybeSingle();
+  if (prescup.error) throw prescup.error;
+  if (!prescup.data) throw new Error('Pas de /setup tournament : impossible de connaître l\'heure du tournoi.');
+  const start = nextBrusselsStart(prescup.data.start_hour, new Date());
+
+  const size = await bracketSize(guild.id);
   const { data: entries, error } = await state.sb
     .from('registration_entries')
     .select('team_name, team_key')
     .eq('channel_id', regChannel)
     .eq('status', 'validated');
   if (error) throw error;
-  if ((entries || []).length !== 16) throw new Error(`16 équipes validées nécessaires (${(entries || []).length} trouvées).`);
+  if ((entries || []).length !== size) {
+    throw new Error(`${size} équipes validées nécessaires (${(entries || []).length} trouvées). Tu peux changer le max avec /registration.`);
+  }
 
   const teams = [...entries].sort(() => Math.random() - 0.5);
   const png = await renderBracketPng(teams.map((t) => t.team_name), 'PRISSCUP');
@@ -214,39 +237,39 @@ async function drawBracket(guild, channelId) {
   });
   if (bErr) throw bErr;
 
-  // Matchs : round 1 rempli, les suivants vides (remplis au fil des résultats).
+  // Matchs : premier round rempli, les suivants vides (remplis au fil des résultats).
   await state.sb.from('tournament_matches').delete().eq('guild_id', guild.id);
-  const rows = [];
-  for (let round = 1; round <= 5; round++) {
-    for (let idx = 0; idx < ROUND_SIZES[round]; idx++) {
-      const a = round === 1 ? teams[2 * idx] : null;
-      const b = round === 1 ? teams[2 * idx + 1] : null;
-      rows.push({
-        guild_id: guild.id, round, idx,
-        a_key: a?.team_key ?? null, a_name: a?.team_name ?? null,
-        b_key: b?.team_key ?? null, b_name: b?.team_name ?? null,
-        status: 'pending', pinged: false
-      });
-    }
-  }
-  const { error: mErr } = await state.sb.from('tournament_matches').insert(rows);
+  const { error: mErr } = await state.sb.from('tournament_matches').insert(buildMatchRows(guild.id, teams));
   if (mErr) throw mErr;
-
-  const prescup = await state.sb.from('prescup_config').select('start_hour').eq('guild_id', guild.id).maybeSingle();
-  if (prescup.error) throw prescup.error;
-  if (!prescup.data) throw new Error('Pas de /setup prescup : impossible de connaître l\'heure du tournoi.');
-  const start = nextBrusselsStart(prescup.data.start_hour, new Date());
 
   const { error: sErr } = await state.sb.from('tournament_state').upsert({
     guild_id: guild.id,
-    channel_id: channelId,
+    channel_id: prescup.data.channel_id, // le salon de /setup tournament
     start_at: start.toISOString(),
     status: 'draft',
     checkin_message_id: null,
     chat_channel_id: null
   }, { onConflict: 'guild_id' });
   if (sErr) throw sErr;
-  return { start, png };
+  return { start, cfg: prescup.data };
+}
+
+// H-4 : tirage + annonce seulement si les équipes sont au complet et que rien n'a été tiré à la main.
+async function autoDraw(cfg, start) {
+  const current = await getState(cfg.guild_id);
+  if (current?.status === 'draft' && new Date(current.start_at).getTime() === start.getTime()) return false;
+
+  const regChannel = await registrationChannelId(cfg.guild_id);
+  if (!regChannel) return false;
+  const size = await bracketSize(cfg.guild_id);
+  const { data, error } = await state.sb.from('registration_entries').select('team_key').eq('channel_id', regChannel).eq('status', 'validated');
+  if (error) throw error;
+  if ((data || []).length !== size) return false;
+
+  const guild = await state.client.guilds.fetch(cfg.guild_id);
+  await drawBracket(guild);
+  await announce(cfg, start);
+  return true;
 }
 
 async function handleStartSlash(interaction) {
@@ -256,8 +279,9 @@ async function handleStartSlash(interaction) {
 
   await interaction.deferReply(ephemeral);
   try {
-    const { start } = await drawBracket(interaction.guild, interaction.channelId);
-    await interaction.editReply({ content: `✅ Bracket tiré. Tournoi : <t:${unix(start)}:F>. Check-in à <t:${unix(new Date(start.getTime() - CHECKIN_BEFORE_MS))}:t>.` });
+    const { start, cfg } = await drawBracket(interaction.guild);
+    await announce(cfg, start);
+    await interaction.editReply({ content: `✅ Bracket tiré et annoncé dans <#${cfg.channel_id}>. Tournoi : <t:${unix(start)}:F>. Check-in à <t:${unix(new Date(start.getTime() - CHECKIN_BEFORE_MS))}:t>.` });
   } catch (err) {
     state.errorLog('/start bracket failed:', err?.message || err);
     await interaction.editReply({ content: `❌ ${err?.message || err}` });
@@ -299,8 +323,16 @@ async function openCheckin(guild, st) {
 
 async function checkedInUserIds(channel, messageId) {
   const msg = await channel.messages.fetch(messageId);
-  const users = await msg.reactions.cache.get(CHECKIN_EMOJI_ID)?.users.fetch({ limit: 100 });
-  return new Set(users ? [...users.values()].filter((u) => !u.bot).map((u) => u.id) : []);
+  const reaction = msg.reactions.cache.get(CHECKIN_EMOJI_ID);
+  const ids = new Set();
+  let after;
+  while (reaction) {
+    const page = await reaction.users.fetch({ limit: 100, after });
+    for (const user of page.values()) if (!user.bot) ids.add(user.id);
+    if (page.size < 100) break;
+    after = [...page.keys()].pop();
+  }
+  return ids;
 }
 
 // Ferme le check-in : retire les équipes sans joueur présent et les remplace par la waitlist.
@@ -313,7 +345,7 @@ async function closeCheckin(guild, st) {
 
   // Tournoi de test : jamais de retrait ni de remplacement sur de vraies équipes.
   const isTest = st.guild_id.startsWith(TEST_PREFIX);
-  const matches = isTest ? [] : (await getMatches(st.guild_id)).filter((m) => m.round === 1);
+  const matches = isTest ? [] : (await getMatches(st.guild_id)).filter((m, _, all) => m.round === firstRoundOf(all));
   for (const match of matches) {
     for (const side of ['a', 'b']) {
       const key = match[`${side}_key`];
@@ -387,7 +419,7 @@ async function pingMatch(guild, st, match) {
   const channel = await tournamentChannel(guild, st);
   const test = isTestState(st);
   const members = await membersFor(guild, [match.a_key, match.b_key]);
-  await sendMatchLaunch(channel, guild, match, members, test);
+  await sendMatchLaunch(channel, guild, match, members, test, sizeOf(await getMatches(st.guild_id)));
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
@@ -413,7 +445,7 @@ async function membersFor(guild, teamKeys) {
 }
 
 // Lancement d'un match du round 1 : message des pings, puis embed avec les membres et l'heure du report.
-async function sendMatchLaunch(channel, guild, match, members, test = false) {
+async function sendMatchLaunch(channel, guild, match, members, test = false, size = 16) {
   const roleA = test ? null : await roleFor(guild, match.a_key);
   const roleB = test ? null : await roleFor(guild, match.b_key);
   const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
@@ -440,7 +472,7 @@ async function sendMatchLaunch(channel, guild, match, members, test = false) {
     .setDescription(description)
     .addFields(
       { name: 'Report at', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
-      ...roundMapsField(match.round)
+      ...roundMapsField(match.round, size)
     );
   // Boutons admin : qui a gagné. Le message est épinglé pour le retrouver facilement.
   const row = new ActionRowBuilder().addComponents(
@@ -466,13 +498,15 @@ async function markPinged(match) {
 // Renvoie le nombre de matchs envoyés.
 async function startTournament(guild, st, channelOverride = null, { force = false } = {}) {
   await setState(st.guild_id, { status: 'live' });
-  const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && (force || !m.pinged));
+  const all = await getMatches(st.guild_id);
+  const size = sizeOf(all);
+  const round1 = all.filter((m) => m.round === firstRoundOf(all) && m.a_key && m.b_key && (force || !m.pinged));
   if (round1.length === 0) return 0;
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
   // Matchups dans le Tournament Chat ; sans chat, dans le salon où le test a été lancé.
   const channel = st.chat_channel_id ? await state.client.channels.fetch(st.chat_channel_id) : (channelOverride ?? (await tournamentChannel(guild, st)));
   for (const match of round1) {
-    await sendMatchLaunch(channel, guild, match, members, isTestState(st));
+    await sendMatchLaunch(channel, guild, match, members, isTestState(st), size);
     await markPinged(match);
   }
   return round1.length;
@@ -491,12 +525,33 @@ async function placeInSlot(guild, st, round, idx, side, team) {
   if (error) throw error;
   await state.sb.from('tournament_matches').update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id);
   const updated = { ...match, [`${side}_key`]: team.key, [`${side}_name`]: team.name };
-  if (updated.a_key && updated.b_key && !updated.pinged && round >= 2) await pingMatch(guild, st, updated);
+  if (updated.a_key && updated.b_key && !updated.pinged) await pingMatch(guild, st, updated);
 }
 
-// Pseudos des joueurs d'une équipe (titulaires puis remplaçants), pour l'embed de victoire.
+// Drapeau emoji d'un code pays ; vide si le pays n'est pas renseigné (« ZZ » = non spécifié).
+function flagOf(code) {
+  const c = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(c) || c === 'ZZ') return '';
+  return String.fromCodePoint(...[...c].map((ch) => 0x1f1e6 + ch.charCodeAt(0) - 65));
+}
+
+// discord_id -> drapeau du pays enregistré (players + lfn_player_profiles).
+async function flagsFor(ids) {
+  const flags = new Map();
+  if (!ids.length) return flags;
+  const { data: players, error } = await state.sb.from('players').select('id, discord_id').in('discord_id', ids);
+  if (error) throw error;
+  if (!players?.length) return flags;
+  const { data: profiles, error: pError } = await state.sb.from('lfn_player_profiles').select('player_id, country_code').in('player_id', players.map((p) => p.id));
+  if (pError) throw pError;
+  const countries = new Map((profiles || []).map((p) => [p.player_id, p.country_code]));
+  for (const p of players) flags.set(p.discord_id, flagOf(countries.get(p.id)));
+  return flags;
+}
+
+// Joueurs d'une équipe : [{ name, flag }]. Titulaires, puis remplaçants si demandé.
 // Ne bloque jamais l'enregistrement du résultat : en cas d'erreur, la liste est vide.
-async function playerNamesFor(guild, teamKey) {
+async function playersFor(guild, teamKey, { subs = true } = {}) {
   try {
     const { data: channels, error: chError } = await state.sb.from('registration_channels').select('channel_id').eq('guild_id', guild.id);
     if (chError) throw chError;
@@ -509,18 +564,85 @@ async function playerNamesFor(guild, teamKey) {
       .eq('status', 'validated')
       .eq('team_key', teamKey);
     if (error) throw error;
-    const ids = [...new Set((data || []).flatMap((row) => [...(row.player_ids || []), ...(row.sub_ids || [])]))];
-    const names = await Promise.all(ids.map(async (id) => {
+    const ids = [...new Set((data || []).flatMap((row) => [...(row.player_ids || []), ...(subs ? row.sub_ids || [] : [])]))];
+    const flags = await flagsFor(ids).catch((err) => {
+      state.warn('Drapeaux indisponibles:', err?.message || err);
+      return new Map();
+    });
+    const players = await Promise.all(ids.map(async (id) => {
       const member = await guild.members.fetch(id).catch(() => null);
       // Joueur parti du serveur : on retombe sur son nom de compte
       const user = member ? null : await state.client.users.fetch(id).catch(() => null);
       const name = member?.displayName ?? user?.username;
-      return name ? escapeMarkdown(name) : null;
+      return name ? { name: escapeMarkdown(name), flag: flags.get(id) || '' } : null;
     }));
-    return names.filter(Boolean);
+    return players.filter(Boolean);
   } catch (err) {
-    state.warn('Pseudos de l\'équipe gagnante indisponibles:', err?.message || err);
+    state.warn('Joueurs de l\'équipe indisponibles:', err?.message || err);
     return [];
+  }
+}
+
+const withFlag = (p) => (p.flag ? `${p.name} ${p.flag}` : p.name);
+
+// ─── Annonce des résultats ──────────────────────────────────────────────────
+
+const RESULT_PING_ROLES = ['competitive', 'daily prisscup']; // recherchés dans le nom du rôle
+const RESULT_EMOJI = '🗳️';
+
+async function resultsMessage(guild, st, winner, loser) {
+  const test = isTestState(st);
+  const guildId = guild.id;
+  const { data: cfg, error } = await state.sb.from('prescup_config').select('*').eq('guild_id', guildId).maybeSingle();
+  if (error) throw error;
+  const edition = cfg?.edition || 1;
+
+  const roles = [...(await guild.roles.fetch()).values()];
+  const pings = RESULT_PING_ROLES.map((wanted) => {
+    const role = roles.find((r) => r.name.toLowerCase().includes(wanted));
+    if (!role) state.warn(`Résultats : rôle « ${wanted} » introuvable.`);
+    return role;
+  }).filter(Boolean);
+
+  const winners = await playersFor(guild, winner.key, { subs: false });
+  const seconds = await playersFor(guild, loser.key, { subs: false });
+  const regChannel = await registrationChannelId(guildId);
+
+  const lines = [];
+  if (pings.length) lines.push(test ? pings.map((r) => `@${r.name}`).join(' ') : pings.map((r) => `<@&${r.id}>`).join(' '));
+  lines.push(
+    `## Daily PrissCup #${edition} RESULTS ${RESULT_EMOJI}`,
+    `🏆 **${escapeMarkdown(winner.name)} | ${winners.map(withFlag).join(' ')}**`,
+    `🥈 **${escapeMarkdown(loser.name)}** | ${seconds.map(withFlag).join(' ')}`
+  );
+  if (regChannel) lines.push('', `**Registrations Opened for Daily PrissCup #${edition + 1}** <#${regChannel}>`);
+
+  return {
+    edition,
+    content: lines.join('\n').slice(0, 2000),
+    allowedMentions: { parse: [], roles: test ? [] : pings.map((r) => r.id) },
+    reactions: [...new Set(['🇼', '🔥', '✅', ...[...winners, ...seconds].map((p) => p.flag).filter(Boolean)])].slice(0, 20)
+  };
+}
+
+// Message simple (sans embed) avec l'image en dessous, puis les réactions.
+async function announceResults(guild, st, winner, loser, channelOverride = null) {
+  const channel = channelOverride ?? (await state.client.channels.fetch(st.channel_id));
+  const { edition, content, allowedMentions, reactions } = await resultsMessage(guild, st, winner, loser);
+  const image = await announcementImage(guild.id);
+  const files = image.files.length ? image.files : image.imageRef ? [{ attachment: image.imageRef, name: 'prisscup.png' }] : [];
+  const msg = await channel.send({ content, files, allowedMentions }).catch((err) => {
+    if (!files.length) throw err;
+    state.warn('Résultats : image impossible à envoyer:', err?.message || err);
+    return channel.send({ content, allowedMentions });
+  });
+  // L'édition suivante : uniquement pour un vrai tournoi.
+  if (!isTestState(st)) {
+    const { error } = await state.sb.from('prescup_config').update({ edition: edition + 1 }).eq('guild_id', guild.id);
+    if (error) state.warn('Résultats : numéro d\'édition non sauvegardé:', error.message);
+  }
+  for (const emoji of reactions) {
+    await msg.react(emoji).catch((err) => state.warn('Résultats : réaction impossible:', err?.message || err));
   }
 }
 
@@ -532,11 +654,11 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   const loser = { key: match[`${loserSide}_key`], name: match[`${loserSide}_name`] };
   const W = winner.name.toUpperCase();
   const L = loser.name.toUpperCase();
-  const round = ROUND_NAMES[match.round].toUpperCase();
+  const round = roundName(match.round, sizeOf(await getMatches(st.guild_id))).toUpperCase();
   await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
 
-  const names = await playerNamesFor(guild, winner.key);
-  const roster = names.length ? `\n\n**Players**\n${names.map((n) => `• ${n}`).join('\n')}` : '';
+  const players = await playersFor(guild, winner.key);
+  const roster = players.length ? `\n\n**Players**\n${players.map((p) => `• ${withFlag(p)}`).join('\n')}` : '';
 
   if (match.round === 4) {
     await setState(st.guild_id, { status: 'done' });
@@ -545,6 +667,7 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
       description: `${score ? `Final: ${score}` : 'Final result'}${roster}`,
       color: 0xf1c40f
     });
+    await announceResults(guild, st, winner, loser).catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
     return;
   }
 
@@ -590,16 +713,19 @@ async function showDodgeMenu(interaction, scope = null) {
   const matches = (await getMatches(scope ?? interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
   const options = [];
   for (const m of matches) {
-    options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.a_name} (${ROUND_NAMES[m.round]})`).setValue(`${m.id}:a`));
-    options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.b_name} (${ROUND_NAMES[m.round]})`).setValue(`${m.id}:b`));
+    options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.a_name} (${roundName(m.round, sizeOf(matches))})`).setValue(`${m.id}:a`));
+    options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.b_name} (${roundName(m.round, sizeOf(matches))})`).setValue(`${m.id}:b`));
   }
   if (options.length === 0) return interaction.reply({ content: 'Aucun match en cours avec deux équipes connues.', ...ephemeral });
 
-  const menu = new StringSelectMenuBuilder()
-    .setCustomId('tournament:dodge')
-    .setPlaceholder('Équipe qui déclare forfait')
-    .addOptions(options.slice(0, 25));
-  await interaction.reply({ content: 'Choisis l\'équipe éliminée (forfait) :', components: [new ActionRowBuilder().addComponents(menu)], ...ephemeral });
+  const rows = [];
+  for (let i = 0; i < options.length; i += 25) {
+    rows.push(new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+      .setCustomId(i ? `tournament:dodge:${i}` : 'tournament:dodge')
+      .setPlaceholder(i ? 'Équipe qui déclare forfait (suite)' : 'Équipe qui déclare forfait')
+      .addOptions(options.slice(i, i + 25))));
+  }
+  await interaction.reply({ content: 'Choisis l\'équipe éliminée (forfait) :', components: rows, ...ephemeral });
 }
 
 // /report score : match en cours -> vainqueur -> 2-0 ou 2-1. Chaque étape est un menu.
@@ -612,7 +738,7 @@ async function showScoreMenu(interaction, scope = null) {
     .setPlaceholder('Match à reporter')
     .addOptions(matches.slice(0, 25).map((m) =>
       new StringSelectMenuOptionBuilder()
-        .setLabel(`${m.a_name} vs ${m.b_name} (${ROUND_NAMES[m.round]})`.slice(0, 100))
+        .setLabel(`${m.a_name} vs ${m.b_name} (${roundName(m.round, sizeOf(matches))})`.slice(0, 100))
         .setValue(m.id)
     ));
   await interaction.reply({ content: 'Quel match ?', components: [new ActionRowBuilder().addComponents(menu)], ...ephemeral });
@@ -632,19 +758,19 @@ async function handleScoreMatch(interaction) {
       new StringSelectMenuOptionBuilder().setLabel(match.a_name).setValue('a'),
       new StringSelectMenuOptionBuilder().setLabel(match.b_name).setValue('b')
     );
-  await interaction.update({ content: `**${match.a_name}** vs **${match.b_name}** (${ROUND_NAMES[match.round]}) — qui a gagné ?`, components: [new ActionRowBuilder().addComponents(menu)] });
+  await interaction.update({ content: `**${match.a_name}** vs **${match.b_name}** (${roundName(match.round, sizeOf(await getMatches(match.guild_id)))}) — qui a gagné ?`, components: [new ActionRowBuilder().addComponents(menu)] });
 }
 
 async function handleScoreWinner(interaction) {
   const matchId = interaction.customId.split(':')[3];
   const side = interaction.values[0];
+  const { data: match, error } = await state.sb.from('tournament_matches').select('round').eq('id', matchId).single();
+  if (error) throw error;
+  const scores = match.round === 4 ? ['3-0', '3-1', '3-2'] : ['2-0', '2-1'];
   const menu = new StringSelectMenuBuilder()
     .setCustomId(`tournament:score:sets:${matchId}:${side}`)
     .setPlaceholder('Score')
-    .addOptions(
-      new StringSelectMenuOptionBuilder().setLabel('2-0').setValue('2-0'),
-      new StringSelectMenuOptionBuilder().setLabel('2-1').setValue('2-1')
-    );
+    .addOptions(scores.map((sc) => new StringSelectMenuOptionBuilder().setLabel(sc).setValue(sc)));
   await interaction.update({ content: 'Score du match ?', components: [new ActionRowBuilder().addComponents(menu)] });
 }
 
@@ -818,10 +944,33 @@ async function testDemo(step, channel) {
   throw new Error('Étape inconnue.');
 }
 
+// Test de l'annonce : la finale du tournoi de test si elle est jouée, sinon deux équipes
+// (les vraies inscrites d'abord, pour voir pseudos et drapeaux).
+async function testResults(guild, st, channel) {
+  const matches = await getMatches(st.guild_id);
+  const final = matches.find((m) => m.round === 4);
+  const side = (m, s) => ({ key: m[`${s}_key`], name: m[`${s}_name`] });
+  let winner;
+  let loser;
+  if (final?.winner_key) {
+    const winnerSide = final.winner_key === final.a_key ? 'a' : 'b';
+    winner = side(final, winnerSide);
+    loser = side(final, winnerSide === 'a' ? 'b' : 'a');
+  } else {
+    const teams = matches
+      .filter((m) => m.round === firstRoundOf(matches))
+      .flatMap((m) => [side(m, 'a'), side(m, 'b')]);
+    teams.sort((x, y) => Number(x.key.startsWith('filler-')) - Number(y.key.startsWith('filler-')));
+    [winner, loser] = teams;
+  }
+  await announceResults(guild, st, winner, loser, channel);
+}
+
 async function testStep(step, channel) {
   const guild = channel.guild;
   const st = await getState(testScope(guild.id));
   if (!st) throw new Error('Crée d\'abord le tournoi de test (bouton Bracket).');
+  if (step === 'results') return testResults(guild, st, channel);
   if (step === 'checkin') return openCheckin(guild, st);
   if (step === 'close') return closeCheckin(guild, st);
   if (step === 'chat') return createChatChannel(guild, st, await state.client.channels.fetch(await registrationChannelId(guild.id)).catch(() => null));
@@ -845,7 +994,7 @@ function attach({ client, supabase, log, warn, errorLog }) {
       return;
     }
     let handler = null;
-    if (id === 'tournament:dodge') handler = handleDodgeSelect;
+    if (id.startsWith('tournament:dodge')) handler = handleDodgeSelect;
     else if (id === 'tournament:score:match') handler = handleScoreMatch;
     else if (id.startsWith('tournament:score:winner:')) handler = handleScoreWinner;
     else if (id.startsWith('tournament:score:sets:')) handler = handleScoreSets;
@@ -870,7 +1019,7 @@ const slashCommands = [
     dm_permission: false,
     default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
     options: [
-      { name: 'bracket', description: 'Tire le bracket des 16 équipes validées', type: ApplicationCommandOptionType.Subcommand }
+      { name: 'bracket', description: 'Tire et annonce le bracket des équipes validées', type: ApplicationCommandOptionType.Subcommand }
     ]
   },
   {
@@ -880,7 +1029,7 @@ const slashCommands = [
     default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
     options: [
       { name: 'dodge', description: 'Déclare une équipe forfait (elle est éliminée, son adversaire passe)', type: ApplicationCommandOptionType.Subcommand },
-      { name: 'score', description: 'Enregistre le résultat d\'un match (2-0 ou 2-1)', type: ApplicationCommandOptionType.Subcommand }
+      { name: 'score', description: 'Enregistre le résultat d\'un match', type: ApplicationCommandOptionType.Subcommand }
     ]
   }
 ];
@@ -889,6 +1038,7 @@ module.exports = {
   slashCommands,
   attach,
   handleStartSlash,
+  autoDraw,
   handleReportSlash: handleReportSlashAny,
   showDodgeMenu,
   showScoreMenu,
