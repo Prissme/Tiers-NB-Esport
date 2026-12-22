@@ -127,13 +127,34 @@ async function announce(cfg, start) {
   state.log(`[Prescup] Annonce envoyée pour ${start.toISOString()} (guild ${cfg.guild_id}).`);
 }
 
+// Image des annonces check-in et maps : celle de /setup prescup si fournie,
+// sinon l'image du salon d'inscription (/registration).
+async function announcementImage(guildId) {
+  const { data: cfg, error } = await state.sb.from('prescup_config').select('image_base64').eq('guild_id', guildId).maybeSingle();
+  if (error) throw error;
+  if (cfg?.image_base64) {
+    const file = new AttachmentBuilder(Buffer.from(cfg.image_base64, 'base64'), { name: 'setup.png' });
+    return { files: [file], imageRef: 'attachment://setup.png' };
+  }
+  const { data: reg, error: regError } = await state.sb.from('registration_channels').select('image_url').eq('guild_id', guildId).limit(1).maybeSingle();
+  if (regError) throw regError;
+  if (reg?.image_url) return { files: [], imageRef: reg.image_url };
+  return { files: [], imageRef: null };
+}
+
 async function postMaps(cfg) {
   const guild = await state.client.guilds.fetch(cfg.guild_id);
   const channel = await state.client.channels.fetch(cfg.channel_id);
   const role = await findTournamentPingRole(guild);
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, maps sans ping.`);
+  const image = await announcementImage(cfg.guild_id);
+  const embeds = image.imageRef
+    ? [new EmbedBuilder().setTitle('🗺️ Maps').setColor(0x5865f2).setImage(image.imageRef)]
+    : [];
   const msg = await channel.send({
     content: buildMapsMessage(role?.id),
+    embeds,
+    files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   await msg.react('✅').catch((err) => state.warn('Prescup: réaction ✅ impossible:', err?.message || err));
@@ -184,22 +205,43 @@ async function handleSetupSlash(interaction) {
   }
 
   const hour = interaction.options.getInteger('hour', true);
+  const image = interaction.options.getAttachment('image');
   if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
     await interaction.reply({ content: '❌ L\'heure doit être un entier entre 0 et 23 (heure belge).', ...ephemeral });
     return;
   }
 
+  let imageBase64 = null;
+  if (image) {
+    if (!image.contentType?.startsWith('image/')) {
+      await interaction.reply({ content: '❌ Le fichier doit être une image.', ...ephemeral });
+      return;
+    }
+    if (image.size > 5 * 1024 * 1024) {
+      await interaction.reply({ content: '❌ Image trop lourde (5 Mo max).', ...ephemeral });
+      return;
+    }
+  }
+
   await interaction.deferReply(ephemeral);
   try {
+    if (image) {
+      const res = await fetch(image.url);
+      if (!res.ok) throw new Error(`téléchargement de l'image impossible (HTTP ${res.status}).`);
+      imageBase64 = Buffer.from(await res.arrayBuffer()).toString('base64');
+    }
+    const row = {
+      guild_id: interaction.guildId,
+      channel_id: interaction.channelId,
+      start_hour: hour,
+      setup_at: new Date().toISOString(),
+      last_announced_start: null,
+      last_maps_start: null
+    };
+    // Sans nouvelle image, on garde celle déjà enregistrée (colonne non envoyée).
+    if (imageBase64) row.image_base64 = imageBase64;
     const { error } = await state.sb.from('prescup_config').upsert(
-      {
-        guild_id: interaction.guildId,
-        channel_id: interaction.channelId,
-        start_hour: hour,
-        setup_at: new Date().toISOString(),
-        last_announced_start: null,
-        last_maps_start: null
-      },
+      row,
       { onConflict: 'guild_id' }
     );
     if (error) throw error;
@@ -251,6 +293,12 @@ const slashCommands = [
             required: true,
             min_value: 0,
             max_value: 23
+          },
+          {
+            name: 'image',
+            description: 'Image des annonces check-in et maps (facultatif, sinon celle de /registration)',
+            type: ApplicationCommandOptionType.Attachment,
+            required: false
           }
         ]
       }
@@ -263,5 +311,6 @@ module.exports = {
   attach,
   handleSetupSlash,
   nextBrusselsStart,
-  brusselsToInstant
+  brusselsToInstant,
+  announcementImage
 };
