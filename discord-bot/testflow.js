@@ -16,6 +16,7 @@ const { renderBracketPng } = require('./bracket/bracket');
 const { buildMapsMessage } = require('./maps');
 const { findTournamentPingRole } = require('./roles');
 const tournament = require('./tournament');
+const { announcementImage } = require('./prescup');
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
 
@@ -90,8 +91,14 @@ async function runBracketStep(channel) {
 
 async function runMapsStep(channel) {
   const role = await findTournamentPingRole(channel.guild);
+  const image = await announcementImage(channel.guild.id);
+  const embeds = image.imageRef
+    ? [new EmbedBuilder().setTitle('🗺️ Maps').setColor(0x5865f2).setImage(image.imageRef)]
+    : [];
   const msg = await channel.send({
     content: buildMapsMessage(role?.id),
+    embeds,
+    files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   await msg.react('✅');
@@ -120,6 +127,21 @@ async function handleButton(interaction) {
     return;
   }
 
+  // Dodge et score répondent eux-mêmes (menu) : pas de deferReply avant.
+  if (step === 'dodge' || step === 'score') {
+    try {
+      const real = await tournament.hasTournament(interaction.guildId);
+      const override = real ? null : tournament.demoMatches();
+      if (step === 'dodge') await tournament.showDodgeMenu(interaction, override);
+      else await tournament.showScoreMenu(interaction, override);
+    } catch (err) {
+      state.errorLog(`/testflow ${step} failed:`, err);
+      if (interaction.replied || interaction.deferred) await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}` });
+      else await interaction.reply({ content: `❌ Erreur : ${err?.message || err}`, ...ephemeral });
+    }
+    return;
+  }
+
   await interaction.deferReply(ephemeral);
   try {
     if (step === 'bracket') {
@@ -128,11 +150,6 @@ async function handleButton(interaction) {
     } else if (step === 'maps') {
       await runMapsStep(interaction.channel);
       await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
-    } else if (step === 'dodge' || step === 'score') {
-      const real = await tournament.hasTournament(interaction.guildId);
-      const override = real ? null : tournament.demoMatches();
-      if (step === 'dodge') await tournament.showDodgeMenu(interaction, override);
-      else await tournament.showScoreMenu(interaction, override);
     } else {
       await tournament.testStep(step, interaction.channel);
       await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
