@@ -61,10 +61,10 @@ async function runBracket(channel) {
   if (!(await tournament.testExists(guild.id))) await tournament.createTestTournament(guild, channel);
   const png = await tournament.testBracketPng(guild.id);
   const start = await nextStartFor(guild.id);
+  const startUnix = Math.floor(start.getTime() / 1000);
   const embed = new EmbedBuilder()
-    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(0x2b5cff)
-    .setDescription(`The tournament starts <t:${Math.floor(start.getTime() / 1000)}:t> (<t:${Math.floor(start.getTime() / 1000)}:R>).`)
+    .setDescription(`# PRISSCUP BRACKET <:info:1584843422102065162>\nThe tournament starts <t:${startUnix}:t> (<t:${startUnix}:R>).`)
     .addFields(scheduleFields(new Date()))
     .setImage('attachment://bracket.png');
   await channel.send({
