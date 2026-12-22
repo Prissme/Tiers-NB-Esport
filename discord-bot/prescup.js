@@ -8,6 +8,7 @@ const { findTournamentPingRole } = require('./roles');
 const { buildMapsMessage } = require('./maps');
 const {
   ApplicationCommandOptionType,
+  AttachmentBuilder,
   EmbedBuilder,
   MessageFlags,
   PermissionsBitField
@@ -81,7 +82,7 @@ async function listConfigs() {
 async function latestBracket(guildId) {
   const { data, error } = await state.sb
     .from('prescup_brackets')
-    .select('image_url, teams, created_at')
+    .select('image_base64, teams, created_at')
     .eq('guild_id', guildId)
     .order('created_at', { ascending: false })
     .limit(1)
@@ -111,11 +112,16 @@ async function announce(cfg, start) {
       { name: '🗺️ Maps', value: `<t:${unix(mapsAt)}:t> (<t:${unix(mapsAt)}:R>)`, inline: true },
       { name: '✅ Check-in', value: `<t:${unix(checkinAt)}:t> (<t:${unix(checkinAt)}:R>)`, inline: true }
     );
-  if (bracket?.image_url) embed.setImage(bracket.image_url);
+  const files = [];
+  if (bracket?.image_base64) {
+    files.push(new AttachmentBuilder(Buffer.from(bracket.image_base64, 'base64'), { name: 'bracket.png' }));
+    embed.setImage('attachment://bracket.png');
+  }
 
   await channel.send({
     content: role ? `<@&${role.id}>` : null,
     embeds: [embed],
+    files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   state.log(`[Prescup] Annonce envoyée pour ${start.toISOString()} (guild ${cfg.guild_id}).`);
