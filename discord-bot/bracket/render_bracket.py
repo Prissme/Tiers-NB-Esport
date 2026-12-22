@@ -39,7 +39,11 @@ def font(size):
                 values.append(700 if "eight" in name else axis["default"])
             f.set_variation_by_axes(values)
         return f
-    raise RuntimeError("Aucune police trouvée. Chemins testés : " + ", ".join(FONT_CANDIDATES))
+    # Dernier recours : police par défaut de Pillow (intégrée, Pillow >= 10.1)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 def fit(draw, text, f, max_w):
     if draw.textlength(text, font=f) <= max_w:
