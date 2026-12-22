@@ -238,13 +238,24 @@ async function createChatChannel(guild, st, regChannelObj) {
     permissionOverwrites: overwrites,
     reason: 'Prissme: tournoi'
   });
+  await sendChatWelcome(chat, guild);
+  await setState(guild.id, { chat_channel_id: chat.id });
+  return chat;
+}
+
+async function sendChatWelcome(chat, guild) {
+  const tp = await findTournamentPingRole(guild);
+  const image = await announcementImage(guild.id);
+  const embed = chatWelcomeEmbed();
+  if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await chat.send({
-    content: `${tp ? `<@&${tp.id}>` : ''} Are you ready starting soon?`.trim(),
+    content: tp ? `<@&${tp.id}>` : null,
+    embeds: [embed],
+    files: image.files,
     allowedMentions: { roles: tp ? [tp.id] : [] }
   });
   await msg.react(CHECK);
-  await setState(guild.id, { chat_channel_id: chat.id });
-  return chat;
+  return msg;
 }
 
 // ─── Lancement et matchs ────────────────────────────────────────────────────
@@ -440,13 +451,35 @@ async function tick() {
 
 // Matchs fictifs (16 équipes tirées au hasard) pour tester sans tournoi.
 // Rien n'est écrit en base : les menus de démo répondent « démo ».
-function demoMatches() {
-  const names = Array.from({ length: 16 }, (_, i) => `Demo team ${i + 1}`).sort(() => Math.random() - 0.5);
+// Tirage de démo par serveur : le bracket de test et les matchs de démo utilisent le même tirage.
+const demoDraws = new Map();
+
+function setDemoDraw(guildId, names) {
+  demoDraws.set(guildId, names.slice(0, 16));
+}
+
+function demoDraw(guildId) {
+  if (!demoDraws.has(guildId)) {
+    setDemoDraw(guildId, Array.from({ length: 16 }, (_, i) => `Demo team ${i + 1}`).sort(() => Math.random() - 0.5));
+  }
+  return demoDraws.get(guildId);
+}
+
+function demoMatches(guildId) {
+  const names = demoDraw(guildId);
   return Array.from({ length: 8 }, (_, i) => ({
     id: `demo-${i}`, round: 1, idx: i, status: 'pending',
     a_key: `demo-${2 * i}`, a_name: names[2 * i],
     b_key: `demo-${2 * i + 1}`, b_name: names[2 * i + 1]
   }));
+}
+
+// Message du salon Tournament Chat : embed avec image, « Are you ready? » puis « Starting soon! ».
+function chatWelcomeEmbed() {
+  return new EmbedBuilder()
+    .setTitle('Are you ready?')
+    .setDescription('Starting soon!')
+    .setColor(0x2b5cff);
 }
 
 async function hasTournament(guildId) {
@@ -455,13 +488,12 @@ async function hasTournament(guildId) {
 
 async function testDemo(step, channel) {
   const guild = channel.guild;
-  const demo = demoMatches();
   if (step === 'checkin') {
-    const msg = await channel.send({
-      embeds: [new EmbedBuilder().setTitle('✅ Check-in (démo)').setColor(0x2ecc71)
-        .setDescription(`React ${CHECK} to check in. (Démo : aucune équipe n'est retirée.)`)],
-      allowedMentions: { parse: [] }
-    });
+    const image = await announcementImage(guild.id);
+    const embed = new EmbedBuilder().setTitle('✅ Check-in (démo)').setColor(0x2ecc71)
+      .setDescription(`React ${CHECK} to check in. (Démo : aucune équipe n'est retirée.)`);
+    if (image.imageRef) embed.setImage(image.imageRef);
+    const msg = await channel.send({ embeds: [embed], files: image.files, allowedMentions: { parse: [] } });
     await msg.react(CHECK);
     return;
   }
@@ -478,13 +510,12 @@ async function testDemo(step, channel) {
       ],
       reason: 'Prissme: test du flow'
     });
-    const msg = await chat.send({ content: 'Are you ready starting soon? (démo)', allowedMentions: { parse: [] } });
-    await msg.react(CHECK);
+    await sendChatWelcome(chat, guild);
     await channel.send({ content: `Salon de démo créé : ${chat}. Supprime-le quand tu as fini.`, allowedMentions: { parse: [] } });
     return;
   }
   if (step === 'round1') {
-    const lines = demo.map((m) => `${m.a_name} vs ${m.b_name} — go round 1`);
+    const lines = demoMatches(guild.id).map((m) => `${m.a_name} vs ${m.b_name} — go round 1`);
     await channel.send({ content: `**[DÉMO, aucun ping]**\n${lines.join('\n')}`, allowedMentions: { parse: [] } });
     return;
   }
@@ -560,6 +591,7 @@ module.exports = {
   showDodgeMenu,
   showScoreMenu,
   demoMatches,
+  setDemoDraw,
   hasTournament,
   testStep,
   nextSlotFor: (round, idx) => ({ winner: round === 4 ? null : { round: round + 1, idx: Math.floor(idx / 2), side: idx % 2 === 0 ? 'a' : 'b' }, loser: round === 3 ? { round: 5, idx: 0, side: idx % 2 === 0 ? 'a' : 'b' } : null })
