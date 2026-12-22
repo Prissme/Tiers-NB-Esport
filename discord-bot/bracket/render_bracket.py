@@ -3,8 +3,11 @@ import sys, json
 from PIL import Image, ImageDraw, ImageFont
 
 import os
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts")
 FONT_CANDIDATES = [
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts", "OpenSans.ttf"),
+    os.path.join(FONT_DIR, "Sekuya.ttf"),
+    os.path.join(FONT_DIR, "Sekuya.otf"),
+    os.path.join(FONT_DIR, "OpenSans.ttf"),
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -15,12 +18,12 @@ BOX_H = ROW_H * 2
 GAP = 26
 COL_X = [40, 420, 800, 1180]
 TOP = 200
-BG = (18, 20, 28)
-PANEL = (34, 38, 52)
-LINE = (120, 130, 160)
-TEXT = (240, 240, 245)
-DIM = (150, 155, 175)
-ACCENT = (255, 196, 64)
+BG = (8, 16, 40)
+PANEL = (18, 34, 78)
+LINE = (95, 135, 210)
+TEXT = (238, 244, 255)
+DIM = (125, 150, 200)
+ACCENT = (120, 190, 255)
 
 def font(size):
     for path in FONT_CANDIDATES:
@@ -62,7 +65,7 @@ def render(teams, title, out_path):
     f_team = font(24)
 
     d.text((40, 38), title, font=f_title, fill=TEXT)
-    d.text((40, 100), "Tirage aléatoire · Simple élimination · Petite finale", font=f_sub, fill=DIM)
+    d.text((40, 100), "Random draw · Single elimination · Third place game", font=f_sub, fill=DIM)
 
     heads = ["ROUND 1", "QUARTER-FINALS", "SEMI-FINALS", "FINAL"]
     for x, h in zip(COL_X, heads):
@@ -70,7 +73,7 @@ def render(teams, title, out_path):
 
     def box(x, y, a, b, winner=None):
         d.rounded_rectangle([x, y, x + BOX_W, y + BOX_H], radius=6, fill=PANEL, outline=(60, 66, 88), width=2)
-        d.line([x, y + ROW_H, x + BOX_W, y + ROW_H], fill=(60, 66, 88), width=2)
+        d.line([x, y + ROW_H, x + BOX_W, y + ROW_H], fill=(48, 78, 150), width=2)
         for i, name in enumerate([a, b]):
             ty = y + i * ROW_H
             label = name if name else "TBD"
