@@ -1,19 +1,17 @@
-"""Rendu du bracket (Pillow). Entrée JSON :
-  {"title": "...", "matches": [{"round": 1, "idx": 0, "a": "Équipe", "b": "Équipe", "winner": "a"|"b"|null}, ...]}
-ou (tirage initial) {"title": "...", "teams": [16 noms]}.
-Rounds : 1 (8 matchs), 2 (4), 3 (2), 4 (finale), 5 (petite finale).
+"""Rendu du bracket (Pillow).
+Entrée JSON : {"title": "...", "matches": [{"round", "idx", "a", "b", "winner": "a"|"b"|null, "sa", "sb"}]}
+ou {"title": "...", "teams": [16 noms]} pour le tirage initial.
 """
 import json
 import os
 import sys
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "fonts")
 NAME_FONT_CANDIDATES = [
     os.path.join(FONT_DIR, "Sekuya.ttf"),
     os.path.join(FONT_DIR, "OpenSans.ttf"),
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
 ]
 THIN_FONT_CANDIDATES = [
     os.path.join(FONT_DIR, "OpenSans.ttf"),
@@ -33,12 +31,12 @@ BG = (8, 16, 40)
 PANEL = (18, 34, 78)
 OUTLINE = (48, 78, 150)
 LINE = (95, 135, 210)
-TEXT = (238, 244, 255)
-WINNER = (150, 220, 255)
-LOSER = (110, 130, 170)
 ACCENT = (120, 190, 255)
-DIM = (125, 150, 200)
-TBD = (70, 96, 150)  # TBD : plus discret
+GLOW = (120, 190, 255)
+WIN = (110, 230, 160)
+LOSE = (240, 100, 100)
+TEXT = (238, 244, 255)
+TBD = (70, 96, 150)
 
 
 def load_font(candidates, size, weight=None):
@@ -58,7 +56,7 @@ def load_font(candidates, size, weight=None):
                     values.append(weight if "eight" in name else axis["default"])
                 f.set_variation_by_axes(values)
             except OSError:
-                pass  # police statique : pas d'axe à régler
+                pass
         return f
     try:
         return ImageFont.load_default(size=size)
@@ -74,49 +72,45 @@ def fit(draw, text, font, max_w):
     return text + "…"
 
 
-def render(matches, title, out_path):
+def draw_box(d, x, y, match, f_team, f_score, f_tbd):
+    d.rounded_rectangle([x, y, x + BOX_W, y + BOX_H], radius=6, fill=PANEL, outline=OUTLINE, width=2)
+    d.line([x, y + ROW_H, x + BOX_W, y + ROW_H], fill=OUTLINE, width=2)
+    winner = match.get("winner") if match else None
+    for i, side in enumerate(["a", "b"]):
+        ty = y + i * ROW_H
+        cy = ty + ROW_H / 2
+        name = match.get(side) if match else None
+        score = match.get("s" + side) if match else None
+        if not name:
+            d.text((x + 14, cy), "TBD", font=f_tbd, fill=TBD, anchor="lm")
+            continue
+        if winner == side:
+            color = WIN
+        elif winner in ("a", "b"):
+            color = LOSE
+        else:
+            color = TEXT
+        d.text((x + 14, cy), fit(d, name, f_team, BOX_W - 70), font=f_team, fill=color, anchor="lm")
+        if score is not None:
+            d.text((x + BOX_W - 14, cy), str(score), font=f_score, fill=color, anchor="rm")
+        if winner == side:
+            d.rectangle([x, ty + 4, x + 4, ty + ROW_H - 4], fill=WIN)
+
+
+def render(matches, out_path):
     index = {(m["round"], m["idx"]): m for m in matches}
-    img = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(img)
+    f_team = load_font(NAME_FONT_CANDIDATES, 19)
+    f_score = load_font(NAME_FONT_CANDIDATES, 18)
+    f_head = load_font(NAME_FONT_CANDIDATES, 15)
+    f_tbd = load_font(THIN_FONT_CANDIDATES, 20, weight=300)
 
-    f_title = load_font(NAME_FONT_CANDIDATES, 54)
-    f_sub = load_font(NAME_FONT_CANDIDATES, 24)
-    f_head = load_font(NAME_FONT_CANDIDATES, 20)
-    f_team = load_font(NAME_FONT_CANDIDATES, 24)
-    f_tbd = load_font(THIN_FONT_CANDIDATES, 22, weight=300)
-
-    for x, h in zip(COL_X, HEADS):
-        d.text((x, TOP - 46), h, font=f_head, fill=ACCENT)
-
-    def box(x, y, match):
-        d.rounded_rectangle([x, y, x + BOX_W, y + BOX_H], radius=6, fill=PANEL, outline=OUTLINE, width=2)
-        d.line([x, y + ROW_H, x + BOX_W, y + ROW_H], fill=OUTLINE, width=2)
-        winner = match.get("winner") if match else None
-        for i, side in enumerate(["a", "b"]):
-            ty = y + i * ROW_H
-            name = match.get(side) if match else None
-            cy = ty + ROW_H / 2
-            if name:
-                color = WINNER if winner == side else (LOSER if winner in ("a", "b") else TEXT)
-                d.text((x + 14, cy), fit(d, name, f_team, BOX_W - 28), font=f_team, fill=color, anchor="lm")
-                if winner == side:
-                    d.rectangle([x, ty + 4, x + 4, ty + ROW_H - 4], fill=ACCENT)
-            else:
-                d.text((x + 14, cy), "TBD", font=f_tbd, fill=TBD, anchor="lm")
-
-    def connect(xr, ya, yb, xnext, ynext, xmid):
-        d.line([xr, ya, xmid, ya], fill=LINE, width=2)
-        d.line([xr, yb, xmid, yb], fill=LINE, width=2)
-        d.line([xmid, ya, xmid, yb], fill=LINE, width=2)
-        d.line([xmid, ynext, xnext, ynext], fill=LINE, width=2)
-
-    # Round 1
+    # Positions de tous les matchs et connecteurs
+    boxes, connectors, headers = [], [], []
     centers = []
     for i in range(ROUND_SIZES[1]):
         y = TOP + i * (BOX_H + GAP)
-        box(COL_X[0], y, index.get((1, i)))
+        boxes.append((COL_X[0], y, index.get((1, i))))
         centers.append(y + BOX_H / 2)
-
     prev = centers
     for col in range(1, 4):
         nxt = []
@@ -124,29 +118,52 @@ def render(matches, title, out_path):
             c1, c2 = prev[2 * j], prev[2 * j + 1]
             cm = (c1 + c2) / 2
             nxt.append(cm)
-            box(COL_X[col], cm - BOX_H / 2, index.get((col + 1, j)))
+            boxes.append((COL_X[col], cm - BOX_H / 2, index.get((col + 1, j))))
             xr = COL_X[col - 1] + BOX_W
-            connect(xr, c1, c2, COL_X[col], cm, xr + 40)
+            connectors.append((xr, c1, c2, COL_X[col], cm, xr + 40))
         prev = nxt
-
     final_y = prev[0] - BOX_H / 2
     third_y = final_y + BOX_H + 120
-    d.text((COL_X[3], third_y - 34), "THIRD PLACE GAME", font=f_head, fill=ACCENT)
-    box(COL_X[3], third_y, index.get((5, 0)))
+    boxes.append((COL_X[3], third_y, index.get((5, 0))))
+    for col, text in enumerate(HEADS):
+        headers.append((COL_X[col], TOP - 46, text))
+    headers.append((COL_X[3], third_y - 34, "THIRD PLACE GAME"))
 
-    img.save(out_path)
+    # Halo lumineux sur les coins
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    for x, y, _ in boxes:
+        for cx, cy in [(x, y), (x + BOX_W, y), (x, y + BOX_H), (x + BOX_W, y + BOX_H)]:
+            gd.ellipse([cx - 7, cy - 7, cx + 7, cy + 7], fill=GLOW + (230,))
+    glow = glow.filter(ImageFilter.GaussianBlur(9))
+    img = Image.alpha_composite(Image.new("RGBA", (W, H), BG + (255,)), glow)
+    d = ImageDraw.Draw(img)
+
+    # Noms de round soulignés
+    for x, y, text in headers:
+        d.text((x, y), text, font=f_head, fill=ACCENT)
+        w = d.textlength(text, font=f_head)
+        d.line([x, y + 24, x + w, y + 24], fill=ACCENT, width=2)
+
+    for xr, ya, yb, xn, yn, xm in connectors:
+        d.line([xr, ya, xm, ya], fill=LINE, width=2)
+        d.line([xr, yb, xm, yb], fill=LINE, width=2)
+        d.line([xm, ya, xm, yb], fill=LINE, width=2)
+        d.line([xm, yn, xn, yn], fill=LINE, width=2)
+
+    for x, y, m in boxes:
+        draw_box(d, x, y, m, f_team, f_score, f_tbd)
+
+    img.convert("RGB").save(out_path)
     return out_path
 
 
 def matches_from_teams(teams):
-    out = []
-    for i in range(8):
-        out.append({"round": 1, "idx": i, "a": teams[2 * i], "b": teams[2 * i + 1], "winner": None})
-    return out
+    return [{"round": 1, "idx": i, "a": teams[2 * i], "b": teams[2 * i + 1], "winner": None} for i in range(8)]
 
 
 if __name__ == "__main__":
     data = json.load(open(sys.argv[1], encoding="utf-8"))
     matches = data.get("matches") or matches_from_teams(data["teams"])
-    render(matches, data.get("title", "PRISSCUP"), sys.argv[2])
+    render(matches, sys.argv[2])
     print("ok", sys.argv[2])
