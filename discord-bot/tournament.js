@@ -118,13 +118,15 @@ async function testBracketPng(guildId) {
 }
 
 // Renvoie le bracket à jour dans le salon du tournoi (après chaque résultat).
-async function postBracket(guild, st) {
+// Bracket à jour. Si un résultat vient d'être enregistré, il est dans le même embed.
+async function postBracket(guild, st, result = null) {
   const channel = await tournamentChannel(guild, st);
   const png = await renderBracketFromMatches(await getMatches(st.guild_id), 'PRISSCUP BRACKET');
   const embed = new EmbedBuilder()
     .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
-    .setColor(0x2b5cff)
+    .setColor(result?.color ?? 0x2b5cff)
     .setImage('attachment://bracket.png');
+  if (result) embed.setDescription(`**${result.title}**\n${result.description}`);
   await channel.send({
     embeds: [embed],
     files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
@@ -252,11 +254,15 @@ async function handleStartSlash(interaction) {
 
 // ─── Check-in ───────────────────────────────────────────────────────────────
 
-function checkinEmbed(closeAt, openedAt = new Date()) {
+// Emoji de check-in : réaction et titre. Dans les réactions, un emoji perso est identifié par son id.
+const CHECKIN_EMOJI = '<:icon_quest:1584856936871108631>';
+const CHECKIN_EMOJI_KEY = 'icon_quest:1584856936871108631';
+const CHECKIN_EMOJI_ID = '1584856936871108631';
+
+function checkinEmbed(closeAt) {
   return new EmbedBuilder()
-    .setTitle('<:icon_quest:1584856936871108631> Check-in')
     .setColor(0x2ecc71)
-    .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in started <t:${unix(openedAt)}:t>.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+    .setDescription(`# PrissCup Check-In ${CHECKIN_EMOJI}\nReact ${CHECKIN_EMOJI} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
 }
 
 async function openCheckin(guild, st) {
@@ -266,7 +272,7 @@ async function openCheckin(guild, st) {
   // Le check-in se ferme 55 min après son ouverture (réel comme test).
   const openedAt = new Date();
   const closeAt = new Date(openedAt.getTime() + CHECKIN_OPEN_MS);
-  const embed = checkinEmbed(closeAt, openedAt);
+  const embed = checkinEmbed(closeAt);
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await channel.send({
@@ -275,13 +281,13 @@ async function openCheckin(guild, st) {
     files: image.files,
     allowedMentions: { roles: !test && role ? [role.id] : [] }
   });
-  await msg.react(CHECK);
+  await msg.react(CHECKIN_EMOJI_KEY);
   await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id, checkin_opened_at: openedAt.toISOString() });
 }
 
 async function checkedInUserIds(channel, messageId) {
   const msg = await channel.messages.fetch(messageId);
-  const users = await msg.reactions.cache.get(CHECK)?.users.fetch({ limit: 100 });
+  const users = await msg.reactions.cache.get(CHECKIN_EMOJI_ID)?.users.fetch({ limit: 100 });
   return new Set(users ? [...users.values()].filter((u) => !u.bot).map((u) => u.id) : []);
 }
 
@@ -418,7 +424,7 @@ async function sendMatchLaunch(channel, guild, match, members, test = false) {
     ...(bLines.length ? bLines : ['—'])
   ].join('\n');
   const embed = new EmbedBuilder()
-    .setColor(0xffffff)
+    .setColor(0xfafafa)
     .setDescription(description)
     .addFields(
       { name: 'Report until', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
@@ -464,24 +470,34 @@ async function placeInSlot(guild, st, round, idx, side, team) {
 }
 
 // Vainqueur -> round suivant. Perdant des demies -> petite finale.
-async function recordResult(guild, st, match, winnerSide, score = null) {
+// Enregistre un résultat (score 2-0 / 2-1, ou forfait) et renvoie le bracket à jour, résultat inclus.
+async function recordResult(guild, st, match, winnerSide, { score = null, forfeit = false } = {}) {
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
   const winner = { key: match[`${winnerSide}_key`], name: match[`${winnerSide}_name`] };
   const loser = { key: match[`${loserSide}_key`], name: match[`${loserSide}_name`] };
+  const W = winner.name.toUpperCase();
+  const L = loser.name.toUpperCase();
+  const round = ROUND_NAMES[match.round].toUpperCase();
   await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
 
   if (match.round === 4) {
-    const channel = await tournamentChannel(guild, st);
-    await channel.send({ content: `🏆 **${winner.name}** wins the PrissCup!`, allowedMentions: { parse: [] } });
     await setState(st.guild_id, { status: 'done' });
-    await postBracket(guild, st);
+    await postBracket(guild, st, {
+      title: `🏆 ${W} WINS THE PRISSCUP`,
+      description: score ? `Final: ${score}` : 'Final result',
+      color: 0xf1c40f
+    });
     return;
   }
 
   const sideNext = match.idx % 2 === 0 ? 'a' : 'b';
   await placeInSlot(guild, st, match.round + 1, Math.floor(match.idx / 2), sideNext, winner);
   if (match.round === 3) await placeInSlot(guild, st, 5, 0, sideNext, loser);
-  await postBracket(guild, st);
+
+  const result = forfeit
+    ? { title: `FORFEIT · ${round}`, description: `# ${L} FORFEITS\n## ${W} ADVANCES`, color: 0xe74c3c }
+    : { title: `RESULT · ${round}`, description: `# ${W} WINS ${score}\n## vs ${L}`, color: 0x2ecc71 };
+  await postBracket(guild, st, result);
 }
 
 // Menu /report dodge : équipes des matchs non terminés qui ont un adversaire connu.
@@ -579,17 +595,7 @@ async function handleScoreSets(interaction) {
   if (match.status === 'done') return interaction.editReply({ content: 'Ce match est déjà terminé.', components: [] });
 
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
-  await recordResult(interaction.guild, st, match, winnerSide, score);
-  const channel = await tournamentChannel(interaction.guild, st);
-  const winnerName = match[`${winnerSide}_name`].toUpperCase();
-  const loserName = match[`${loserSide}_name`].toUpperCase();
-  await channel.send({
-    embeds: [new EmbedBuilder()
-      .setTitle(`RESULT · ${ROUND_NAMES[match.round].toUpperCase()}`)
-      .setColor(0x2ecc71)
-      .setDescription(`# ${winnerName} WINS ${score}\n## vs ${loserName}`)],
-    allowedMentions: { parse: [] }
-  });
+  await recordResult(interaction.guild, st, match, winnerSide, { score });
   await interaction.editReply({ content: `✅ Résultat enregistré : ${match[`${winnerSide}_name`]} ${score}.`, components: [] });
 }
 
@@ -604,17 +610,7 @@ async function handleDodgeSelect(interaction) {
 
   await interaction.deferUpdate();
   const winnerSide = side === 'a' ? 'b' : 'a';
-  await recordResult(interaction.guild, st, match, winnerSide);
-  const channel = await tournamentChannel(interaction.guild, st);
-  const loserName = match[`${side}_name`].toUpperCase();
-  const winnerName = match[`${winnerSide}_name`].toUpperCase();
-  await channel.send({
-    embeds: [new EmbedBuilder()
-      .setTitle(`FORFEIT · ${ROUND_NAMES[match.round].toUpperCase()}`)
-      .setColor(0xe74c3c)
-      .setDescription(`# ${loserName} FORFEITS\n## ${winnerName} ADVANCES`)],
-    allowedMentions: { parse: [] }
-  });
+  await recordResult(interaction.guild, st, match, winnerSide, { forfeit: true });
   await interaction.editReply({ content: '✅ Résultat enregistré.', components: [] });
 }
 
@@ -697,7 +693,7 @@ async function testDemo(step, channel) {
       files: image.files,
       allowedMentions: { roles: role ? [role.id] : [] }
     });
-    await msg.react(CHECK);
+    await msg.react(CHECKIN_EMOJI_KEY);
     return;
   }
   if (step === 'chat') {
