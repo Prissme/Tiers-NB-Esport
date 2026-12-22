@@ -635,7 +635,8 @@ async function resultsMessage(guild, st, winner, loser) {
 // Message simple (sans embed) avec l'image en dessous, puis les réactions.
 async function announceResults(guild, st, winner, loser, channelOverride = null) {
   const channel = channelOverride ?? (await state.client.channels.fetch(st.channel_id));
-  const { edition, content, allowedMentions, reactions } = await resultsMessage(guild, st, winner, loser);
+  const { edition, content, reactions } = await resultsMessage(guild, st, winner, loser);
+  const allowedMentions = { parse: [] }; // aucune notification
   const image = await announcementImage(guild.id);
   const files = image.files.length ? image.files : image.imageRef ? [{ attachment: image.imageRef, name: 'prisscup.png' }] : [];
   const msg = await channel.send({ content, files, allowedMentions }).catch((err) => {
