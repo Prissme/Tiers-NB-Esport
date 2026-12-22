@@ -124,9 +124,8 @@ async function announce(cfg, start) {
   const bracket = await latestBracket(cfg.guild_id);
 
   const embed = new EmbedBuilder()
-    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
+    .setDescription(`# PRISSCUP BRACKET <:info:1584843422102065162>\nThe tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
     .setColor(0xffc440)
-    .setDescription(`The tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
     .addFields(scheduleFields(new Date()));
   const files = [];
   if (bracket?.image_base64) {
