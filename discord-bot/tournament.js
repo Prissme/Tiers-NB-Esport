@@ -500,6 +500,13 @@ async function startTournament(guild, st, channelOverride = null, { force = fals
   await setState(st.guild_id, { status: 'live' });
   const all = await getMatches(st.guild_id);
   const size = sizeOf(all);
+  // Équipe seule (adversaire retiré au check-in, sans remplaçant) : elle passe au round suivant.
+  const first = firstRoundOf(all);
+  for (const m of all.filter((x) => x.round === first && x.status !== 'done' && Boolean(x.a_key) !== Boolean(x.b_key))) {
+    const s = m.a_key ? 'a' : 'b';
+    await state.sb.from('tournament_matches').update({ winner_key: m[`${s}_key`], status: 'done' }).eq('id', m.id);
+    await placeInSlot(guild, st, m.round + 1, Math.floor(m.idx / 2), m.idx % 2 === 0 ? 'a' : 'b', { key: m[`${s}_key`], name: m[`${s}_name`] });
+  }
   const round1 = all.filter((m) => m.round === firstRoundOf(all) && m.a_key && m.b_key && (force || !m.pinged));
   if (round1.length === 0) return 0;
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
