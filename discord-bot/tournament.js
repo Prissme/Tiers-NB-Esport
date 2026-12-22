@@ -22,6 +22,7 @@ const { renderBracketPng } = require('./bracket/bracket');
 const { findTournamentPingRole, onTeamWithdrawn } = require('./roles');
 const { nextBrusselsStart } = require('./prescup');
 const registration = require('./registration');
+const { announcementImage } = require('./prescup');
 
 const TICK_MS = 60 * 1000;
 const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
@@ -163,9 +164,12 @@ async function openCheckin(guild, st) {
     .setTitle('✅ Check-in')
     .setColor(0x2ecc71)
     .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+  const image = await announcementImage(guild.id);
+  if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await channel.send({
     content: role ? `<@&${role.id}>` : null,
     embeds: [embed],
+    files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   await msg.react(CHECK);
