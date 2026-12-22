@@ -106,7 +106,13 @@ async function handleButton(interaction) {
   try {
     if (step === 'bracket') await runBracket(interaction.channel);
     else if (step === 'maps') await runMaps(interaction.channel);
-    else await tournament.testStep(step, interaction.channel);
+    else {
+      const sent = await tournament.testStep(step, interaction.channel);
+      if (step === 'round1' && sent === 0) {
+        await interaction.editReply({ content: '⚠️ Aucun match à lancer : le tournoi de test n\'a pas 16 équipes ou n\'a pas été créé.' });
+        return;
+      }
+    }
     await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
   } catch (err) {
     state.errorLog(`/testflow ${step} failed:`, err);
