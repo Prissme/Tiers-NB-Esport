@@ -155,15 +155,19 @@ async function handleStartSlash(interaction) {
 
 // ─── Check-in ───────────────────────────────────────────────────────────────
 
+function checkinEmbed(closeAt) {
+  return new EmbedBuilder()
+    .setTitle('✅ Check-in')
+    .setColor(0x2ecc71)
+    .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+}
+
 async function openCheckin(guild, st) {
   const channel = await state.client.channels.fetch(st.channel_id);
   const role = await findTournamentPingRole(guild);
   const start = new Date(st.start_at);
   const closeAt = new Date(start.getTime() - CHECKIN_CLOSE_BEFORE_MS);
-  const embed = new EmbedBuilder()
-    .setTitle('✅ Check-in')
-    .setColor(0x2ecc71)
-    .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+  const embed = checkinEmbed(closeAt);
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await channel.send({
@@ -272,10 +276,77 @@ async function pingMatch(guild, st, match) {
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
+// Membres validés par équipe (titulaires, remplaçants, coach, manager).
+async function membersFor(guild, teamKeys) {
+  const members = new Map();
+  if (teamKeys.length === 0) return members;
+  const { data: channels, error: chError } = await state.sb.from('registration_channels').select('channel_id').eq('guild_id', guild.id);
+  if (chError) throw chError;
+  const channelIds = (channels || []).map((c) => c.channel_id);
+  if (channelIds.length === 0) return members;
+  const { data, error } = await state.sb
+    .from('registration_entries')
+    .select('team_key, player_ids, sub_ids, coach_id, manager_id')
+    .in('channel_id', channelIds)
+    .eq('status', 'validated')
+    .in('team_key', teamKeys);
+  if (error) throw error;
+  for (const row of data || []) {
+    members.set(row.team_key, [...new Set([...row.player_ids, ...(row.sub_ids || []), row.coach_id, row.manager_id].filter(Boolean))]);
+  }
+  return members;
+}
+
+// Lancement d'un match du round 1 : message des pings, puis embed avec les membres et l'heure du report.
+async function sendRound1Match(channel, guild, match, members) {
+  const roleA = await roleFor(guild, match.a_key);
+  const roleB = await roleFor(guild, match.b_key);
+  const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
+  await channel.send({
+    content: `${mention(roleA, match.a_name)} ${mention(roleB, match.b_name)}`,
+    allowedMentions: { roles }
+  });
+
+  const reportBy = Math.floor(Date.now() / 1000) + 15 * 60;
+  const linesOf = (key) => (members.get(key) || []).map((id) => `<@${id}>`);
+  const aLines = linesOf(match.a_key);
+  const bLines = linesOf(match.b_key);
+  const description = [
+    `**${match.a_name}**`,
+    ...(aLines.length ? aLines : ['—']),
+    '',
+    '# VS',
+    '',
+    `**${match.b_name}**`,
+    ...(bLines.length ? bLines : ['—'])
+  ].join('\n');
+  const embed = new EmbedBuilder()
+    .setColor(0xffffff)
+    .setDescription(description)
+    .addFields({ name: 'Report until', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)` });
+  await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+}
+
+async function markPinged(match) {
+  if (String(match.id).startsWith('demo-')) return;
+  await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
+}
+
 async function startTournament(guild, st) {
   await setState(guild.id, { status: 'live' });
-  for (const match of (await getMatches(guild.id)).filter((m) => m.round === 1)) {
-    if (match.a_key && match.b_key && !match.pinged) await pingMatch(guild, { ...st, status: 'live' }, match);
+  const round1 = (await getMatches(guild.id)).filter((m) => m.round === 1 && m.a_key && m.b_key && !m.pinged);
+  const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
+  const channel = await tournamentChannel(guild, st);
+  for (const match of round1) {
+    await sendRound1Match(channel, guild, match, members);
+    await markPinged(match);
+  }
+}
+
+// Test du round 1 sans tournoi : matchs fictifs, même format que le vrai lancement.
+async function testRound1Demo(channel) {
+  for (const match of demoMatches(channel.guild.id)) {
+    await sendRound1Match(channel, channel.guild, match, new Map());
   }
 }
 
@@ -477,7 +548,7 @@ function demoMatches(guildId) {
 // Message du salon Tournament Chat : embed avec image, « Are you ready? » puis « Starting soon! ».
 function chatWelcomeEmbed() {
   return new EmbedBuilder()
-    .setTitle('Are you ready?')
+    .setTitle('ARE YOU READY?')
     .setDescription('<:info:1584843422102065162> Starting soon!')
     .setColor(0x2b5cff);
 }
@@ -490,8 +561,7 @@ async function testDemo(step, channel) {
   const guild = channel.guild;
   if (step === 'checkin') {
     const image = await announcementImage(guild.id);
-    const embed = new EmbedBuilder().setTitle('✅ Check-in (demo)').setColor(0x2ecc71)
-      .setDescription(`React ${CHECK} to check in. (Demo: no team will be removed.)`);
+    const embed = checkinEmbed(new Date(Date.now() + 55 * 60 * 1000));
     if (image.imageRef) embed.setImage(image.imageRef);
     const msg = await channel.send({ embeds: [embed], files: image.files, allowedMentions: { parse: [] } });
     await msg.react(CHECK);
@@ -511,12 +581,11 @@ async function testDemo(step, channel) {
       reason: 'Prissme: test du flow'
     });
     await sendChatWelcome(chat, guild, { ping: false });
-    await channel.send({ content: `Salon de démo créé : ${chat}. Supprime-le quand tu as fini.`, allowedMentions: { parse: [] } });
+    await channel.send({ content: `Test channel: ${chat}. Delete it when you are done.`, allowedMentions: { parse: [] } });
     return;
   }
   if (step === 'round1') {
-    const lines = demoMatches(guild.id).map((m) => `${m.a_name} vs ${m.b_name} — go round 1`);
-    await channel.send({ content: `**[DÉMO, aucun ping]**\n${lines.join('\n')}`, allowedMentions: { parse: [] } });
+    await testRound1Demo(channel);
     return;
   }
   throw new Error('Étape inconnue.');
@@ -544,7 +613,7 @@ function attach({ client, supabase, log, warn, errorLog }) {
     const id = interaction.customId;
     const values = interaction.values || [];
     if (id.includes('demo-') || values.some((v) => String(v).startsWith('demo-'))) {
-      interaction.update({ content: '🧪 Démo : rien n\'a été enregistré.', components: [] }).catch(() => {});
+      interaction.update({ content: '🧪 Test: nothing was recorded.', components: [] }).catch(() => {});
       return;
     }
     let handler = null;
