@@ -25,7 +25,8 @@ const STEPS = [
   { id: 'checkin', label: 'Check-in (S-1h)', ready: true, detail: 'Ouvre le check-in (ping + ✅) dans le salon de setup' },
   { id: 'chat', label: 'Tournament Chat (S-5 min)', ready: true, detail: 'Crée le salon tournament-chat (lecture seule sauf tournament ping)' },
   { id: 'round1', label: 'Lancement du round 1', ready: true, detail: 'Ping 2 à 2 les rôles d\'équipe du round 1' },
-  { id: 'dodge', label: '/report dodge (menu)', ready: true, detail: 'Ouvre le menu de forfait' }
+  { id: 'dodge', label: '/report dodge (menu)', ready: true, detail: 'Ouvre le menu de forfait (démo si pas de tournoi)' },
+  { id: 'score', label: '/report score (menu)', ready: true, detail: 'Ouvre le menu de résultat 2-0 / 2-1 (démo si pas de tournoi)' }
 ];
 
 function buildPanel() {
@@ -127,8 +128,11 @@ async function handleButton(interaction) {
     } else if (step === 'maps') {
       await runMapsStep(interaction.channel);
       await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
-    } else if (step === 'dodge') {
-      await tournament.showDodgeMenu(interaction);
+    } else if (step === 'dodge' || step === 'score') {
+      const real = await tournament.hasTournament(interaction.guildId);
+      const override = real ? null : tournament.demoMatches();
+      if (step === 'dodge') await tournament.showDodgeMenu(interaction, override);
+      else await tournament.showScoreMenu(interaction, override);
     } else {
       await tournament.testStep(step, interaction.channel);
       await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
