@@ -135,7 +135,7 @@ async function announce(cfg, start) {
   }
 
   await channel.send({
-    content: role ? `<@&${role.id}>` : null,
+    content: role ? `||<@&${role.id}>||` : null, // ping en spoiler
     embeds: [embed],
     files,
     allowedMentions: { roles: role ? [role.id] : [] }
