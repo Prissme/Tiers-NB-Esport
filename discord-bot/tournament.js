@@ -34,6 +34,75 @@ const ROUND_SIZES = { 1: 8, 2: 4, 3: 2, 4: 1, 5: 1 };
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
 
 const unix = (d) => Math.floor(new Date(d).getTime() / 1000);
+
+// Tournoi de test : même logique que le vrai, avec un identifiant de serveur dédié (« test:<id> »).
+const TEST_PREFIX = 'test:';
+const testScope = (guildId) => `${TEST_PREFIX}${guildId}`;
+
+async function stateOfMatch(matchId) {
+  const { data, error } = await state.sb.from('tournament_matches').select('guild_id').eq('id', matchId).single();
+  if (error) throw error;
+  return getState(data.guild_id);
+}
+
+async function testExists(guildId) {
+  return Boolean(await getState(testScope(guildId)));
+}
+
+// Crée un tournoi de test : équipes validées réelles d'abord, puis « Team filler » jusqu'à 16.
+async function createTestTournament(guild, channel) {
+  const scope = testScope(guild.id);
+  await state.sb.from('tournament_matches').delete().eq('guild_id', scope);
+  await state.sb.from('tournament_state').delete().eq('guild_id', scope);
+
+  const regChannel = await registrationChannelId(guild.id);
+  let real = [];
+  if (regChannel) {
+    const { data, error } = await state.sb
+      .from('registration_entries')
+      .select('team_name, team_key')
+      .eq('channel_id', regChannel)
+      .eq('status', 'validated')
+      .order('created_at', { ascending: true })
+      .limit(16);
+    if (error) throw error;
+    real = data || [];
+  }
+  const teams = real.map((r) => ({ key: r.team_key, name: r.team_name }));
+  for (let i = teams.length; i < 16; i++) teams.push({ key: `filler-${i}`, name: `Team filler ${i + 1}` });
+  teams.sort(() => Math.random() - 0.5);
+
+  const rows = [];
+  for (let round = 1; round <= 5; round++) {
+    for (let idx = 0; idx < ROUND_SIZES[round]; idx++) {
+      const a = round === 1 ? teams[2 * idx] : null;
+      const b = round === 1 ? teams[2 * idx + 1] : null;
+      rows.push({
+        guild_id: scope, round, idx,
+        a_key: a?.key ?? null, a_name: a?.name ?? null,
+        b_key: b?.key ?? null, b_name: b?.name ?? null,
+        status: 'pending', pinged: false
+      });
+    }
+  }
+  const { error: mErr } = await state.sb.from('tournament_matches').insert(rows);
+  if (mErr) throw mErr;
+  const { error: sErr } = await state.sb.from('tournament_state').insert({
+    guild_id: scope,
+    channel_id: channel.id,
+    start_at: new Date().toISOString(),
+    status: 'draft'
+  });
+  if (sErr) throw sErr;
+  return teams;
+}
+
+// Image du bracket de test, à partir du round 1 du tournoi de test.
+async function testBracketPng(guildId) {
+  const round1 = (await getMatches(testScope(guildId))).filter((m) => m.round === 1);
+  const names = round1.flatMap((m) => [m.a_name, m.b_name]);
+  return renderBracketPng(names, 'PRISSCUP');
+}
 const isAdmin = (i) => i.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild) ?? false;
 
 // ─── Données ────────────────────────────────────────────────────────────────
@@ -157,7 +226,7 @@ async function handleStartSlash(interaction) {
 
 function checkinEmbed(closeAt) {
   return new EmbedBuilder()
-    .setTitle('✅ Check-in')
+    .setTitle('<:icon_quest:1584852226172784660> Check-in')
     .setColor(0x2ecc71)
     .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
 }
@@ -177,7 +246,7 @@ async function openCheckin(guild, st) {
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   await msg.react(CHECK);
-  await setState(guild.id, { status: 'checkin', checkin_message_id: msg.id });
+  await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id });
 }
 
 async function checkedInUserIds(channel, messageId) {
@@ -194,7 +263,9 @@ async function closeCheckin(guild, st) {
   const regChannelObj = regChannel ? await state.client.channels.fetch(regChannel) : null;
   const report = [];
 
-  const matches = (await getMatches(guild.id)).filter((m) => m.round === 1);
+  // Tournoi de test : jamais de retrait ni de remplacement sur de vraies équipes.
+  const isTest = st.guild_id.startsWith(TEST_PREFIX);
+  const matches = isTest ? [] : (await getMatches(st.guild_id)).filter((m) => m.round === 1);
   for (const match of matches) {
     for (const side of ['a', 'b']) {
       const key = match[`${side}_key`];
@@ -219,7 +290,7 @@ async function closeCheckin(guild, st) {
 
   // Salon Tournament Chat (même catégorie que le salon d'inscription)
   await createChatChannel(guild, st, regChannelObj);
-  await setState(guild.id, { status: 'closed' });
+  await setState(st.guild_id, { status: 'closed' });
   await channel.send({
     embeds: [new EmbedBuilder().setTitle('🔒 Check-in closed').setColor(0x95a5a6).setDescription(report.length ? report.join('\n') : 'Every team checked in.')],
     allowedMentions: { parse: [] }
@@ -243,7 +314,7 @@ async function createChatChannel(guild, st, regChannelObj) {
     reason: 'Prissme: tournoi'
   });
   await sendChatWelcome(chat, guild);
-  await setState(guild.id, { chat_channel_id: chat.id });
+  await setState(st.guild_id, { chat_channel_id: chat.id });
   return chat;
 }
 
@@ -333,8 +404,8 @@ async function markPinged(match) {
 }
 
 async function startTournament(guild, st) {
-  await setState(guild.id, { status: 'live' });
-  const round1 = (await getMatches(guild.id)).filter((m) => m.round === 1 && m.a_key && m.b_key && !m.pinged);
+  await setState(st.guild_id, { status: 'live' });
+  const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && !m.pinged);
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
   const channel = await tournamentChannel(guild, st);
   for (const match of round1) {
@@ -352,7 +423,7 @@ async function testRound1Demo(channel) {
 
 // Place une équipe dans un match. Un match de round 2+ est lancé dès que ses deux côtés sont connus.
 async function placeInSlot(guild, st, round, idx, side, team) {
-  const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('guild_id', guild.id).eq('round', round).eq('idx', idx).single();
+  const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('guild_id', st.guild_id).eq('round', round).eq('idx', idx).single();
   if (error) throw error;
   await state.sb.from('tournament_matches').update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id);
   const updated = { ...match, [`${side}_key`]: team.key, [`${side}_name`]: team.name };
@@ -369,7 +440,7 @@ async function recordResult(guild, st, match, winnerSide, score = null) {
   if (match.round === 4) {
     const channel = await tournamentChannel(guild, st);
     await channel.send({ content: `🏆 **${winner.name}** wins the PrissCup!`, allowedMentions: { parse: [] } });
-    await setState(guild.id, { status: 'done' });
+    await setState(st.guild_id, { status: 'done' });
     return;
   }
 
@@ -395,9 +466,9 @@ async function handleReportSlashAny(interaction) {
   return interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
 }
 
-async function showDodgeMenu(interaction, override = null) {
+async function showDodgeMenu(interaction, scope = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
-  const matches = override ?? (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
+  const matches = (await getMatches(scope ?? interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
   const options = [];
   for (const m of matches) {
     options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.a_name} (${ROUND_NAMES[m.round]})`).setValue(`${m.id}:a`));
@@ -413,9 +484,9 @@ async function showDodgeMenu(interaction, override = null) {
 }
 
 // /report score : match en cours -> vainqueur -> 2-0 ou 2-1. Chaque étape est un menu.
-async function showScoreMenu(interaction, override = null) {
+async function showScoreMenu(interaction, scope = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
-  const matches = override ?? (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
+  const matches = (await getMatches(scope ?? interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
   if (matches.length === 0) return interaction.reply({ content: 'Aucun match en cours avec deux équipes connues.', ...ephemeral });
   const menu = new StringSelectMenuBuilder()
     .setCustomId('tournament:score:match')
@@ -464,7 +535,7 @@ async function handleScoreSets(interaction) {
   const [, , , matchId, winnerSide] = interaction.customId.split(':');
   if (!['a', 'b'].includes(winnerSide)) return interaction.reply({ content: '❌ Choix invalide.', ...ephemeral });
   const score = interaction.values[0];
-  const st = await getState(interaction.guildId);
+  const st = await stateOfMatch(matchId);
   if (!st) return interaction.reply({ content: '❌ Pas de tournoi en cours.', ...ephemeral });
 
   await interaction.deferUpdate();
@@ -488,7 +559,7 @@ async function handleDodgeSelect(interaction) {
   const [matchId, side] = interaction.values[0].split(':');
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
-  const st = await getState(interaction.guildId);
+  const st = await stateOfMatch(matchId);
   if (!st) return interaction.reply({ content: '❌ Pas de tournoi en cours.', ...ephemeral });
 
   await interaction.deferUpdate();
@@ -502,7 +573,7 @@ async function handleDodgeSelect(interaction) {
 // ─── Tick (planificateur) ───────────────────────────────────────────────────
 
 async function tick() {
-  const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['draft', 'checkin', 'closed']);
+  const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['draft', 'checkin', 'closed']).not('guild_id', 'like', 'test:%');
   if (error) throw error;
   const now = Date.now();
   for (const st of states || []) {
@@ -560,10 +631,17 @@ async function hasTournament(guildId) {
 async function testDemo(step, channel) {
   const guild = channel.guild;
   if (step === 'checkin') {
+    // Même message que le vrai check-in : ping du rôle tournament ping, image, réaction ✅.
+    const role = await findTournamentPingRole(guild);
     const image = await announcementImage(guild.id);
     const embed = checkinEmbed(new Date(Date.now() + 55 * 60 * 1000));
     if (image.imageRef) embed.setImage(image.imageRef);
-    const msg = await channel.send({ embeds: [embed], files: image.files, allowedMentions: { parse: [] } });
+    const msg = await channel.send({
+      content: role ? `<@&${role.id}>` : null,
+      embeds: [embed],
+      files: image.files,
+      allowedMentions: { roles: role ? [role.id] : [] }
+    });
     await msg.react(CHECK);
     return;
   }
@@ -593,9 +671,10 @@ async function testDemo(step, channel) {
 
 async function testStep(step, channel) {
   const guild = channel.guild;
-  const st = await getState(guild.id);
-  if (!st) return testDemo(step, channel);
+  const st = await getState(testScope(guild.id));
+  if (!st) throw new Error('Crée d\'abord le tournoi de test (bouton Bracket).');
   if (step === 'checkin') return openCheckin(guild, st);
+  if (step === 'close') return closeCheckin(guild, st);
   if (step === 'chat') return createChatChannel(guild, st, await state.client.channels.fetch(await registrationChannelId(guild.id)).catch(() => null));
   if (step === 'round1') return startTournament(guild, st);
   throw new Error('Étape inconnue.');
@@ -659,9 +738,10 @@ module.exports = {
   handleReportSlash: handleReportSlashAny,
   showDodgeMenu,
   showScoreMenu,
-  demoMatches,
-  setDemoDraw,
-  hasTournament,
+  testScope,
+  testExists,
+  createTestTournament,
+  testBracketPng,
   testStep,
   nextSlotFor: (round, idx) => ({ winner: round === 4 ? null : { round: round + 1, idx: Math.floor(idx / 2), side: idx % 2 === 0 ? 'a' : 'b' }, loser: round === 3 ? { round: 5, idx: 0, side: idx % 2 === 0 ? 'a' : 'b' } : null })
 };
