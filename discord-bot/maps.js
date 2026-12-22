@@ -47,7 +47,7 @@ function roundMapsField(round) {
 function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
   const sentUnix = Math.floor(sentAt.getTime() / 1000);
   const embed = new EmbedBuilder()
-    .setColor(0xffffff)
+    .setColor(0xfafafa)
     .setDescription(`${MAPS_LINES.join('\n')}\n\n-# Maps sent <t:${sentUnix}:t>`);
   if (imageRef) embed.setImage(imageRef);
   // Ping en spoiler, pour l'esthétique (il notifie quand même).
