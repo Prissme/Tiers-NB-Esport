@@ -1,39 +1,49 @@
 'use strict';
 
+// Maps par round + annonce complète. Les emojis de modes sont ceux du serveur.
 const { EmbedBuilder } = require('discord.js');
 
-// Annonce des maps (S-2h). Le texte est envoyé tel quel, avec le ping du rôle tournament ping.
+const MODE = {
+  gem_grab: '<:gem_grab_icon:1584742811234861137>',
+  brawl_ball: '<:brawl_ball_icon:1584742814275866645>',
+  heist: '<:heist_icon:1584742806579322952>',
+  hot_zone: '<:hot_zone_icon:1584742802791604264>',
+  knock_out: '<:knock_out_icon:1584742822995689584>',
+  wipeout: '<:wipeout_icon:1584742818524696608>'
+};
+
+const SECTIONS = {
+  1: { title: 'ROUND 1 (BO3)', maps: [['Hard Rock Mine', 'gem_grab'], ['Beach Ball', 'brawl_ball'], ['Kaboom Canyon', 'heist']] },
+  2: { title: 'QUARTERS (BO3)', maps: [['Safe Zone', 'heist'], ['Open Business', 'hot_zone'], ["Belle's Rock", 'knock_out']] },
+  3: { title: 'SEMIS (BO3)', maps: [['Shooting Star', 'wipeout'], ['Pinball Dreams', 'brawl_ball'], ['Undermine', 'gem_grab']] },
+  4: { title: 'FINALS (BO5)', maps: [['Out in the Open', 'knock_out'], ['Bridge Too Far', 'heist'], ['Layer Cake', 'wipeout'], ['Ring of Fire', 'hot_zone'], ['Triple Dribble', 'brawl_ball']] }
+};
+// La petite finale se joue avec les maps des demies.
+SECTIONS[5] = SECTIONS[3];
+
+const sectionLines = (round) => {
+  const sec = SECTIONS[round];
+  return [`## ${sec.title}`, ...sec.maps.map(([name, mode]) => `- ${name} ${MODE[mode]}`)];
+};
+
 const MAPS_LINES = [
   '# PrissCup Maps <:map_maker_icon:1584852221642805359>',
-  '## ROUND 1 (BO3)',
-  '- Hard Rock Mine <:gem_grab_icon:1584742811234861137>',
-  '- Beach Ball <:brawl_ball_icon:1584742814275866645>',
-  '- Kaboom Canyon <:heist_icon:1584742806579322952>',
-  '## QUARTERS (BO3)',
-  '- Safe Zone <:heist_icon:1584742806579322952>',
-  '- Open Business <:hot_zone_icon:1584742802791604264>',
-  "- Belle's Rock <:knock_out_icon:1584742822995689584>",
-  '## SEMIS (BO3)',
-  '- Shooting Star <:wipeout_icon:1584742818524696608>',
-  '- Pinball Dreams <:brawl_ball_icon:1584742814275866645>',
-  '- Undermine <:gem_grab_icon:1584742811234861137>',
-  '## FINALS (BO5)',
-  '- Out in the Open <:knock_out_icon:1584742822995689584>',
-  '- Bridge Too Far <:heist_icon:1584742806579322952>',
-  '- Layer Cake <:wipeout_icon:1584742818524696608>',
-  '- Ring of Fire <:hot_zone_icon:1584742802791604264>',
-  '- Triple Dribble <:brawl_ball_icon:1584742814275866645>',
+  ...sectionLines(1),
+  ...sectionLines(2),
+  ...sectionLines(3),
+  ...sectionLines(4),
   '## REPORT ANY NO-SHOWS 15 MINUTES AFTER THE ROUND STARTED',
   '# GOOD LUCK :)'
 ];
 
-function buildMapsMessage(roleId) {
-  const ping = roleId ? `-# <@&${roleId}>` : '-# @tournament ping';
-  return [ping, ...MAPS_LINES].join('\n');
+// Champ d'embed « Maps » pour un round donné (ex. ROUND 1 pour un match de round 1).
+function roundMapsField(round) {
+  const sec = SECTIONS[round];
+  if (!sec) return [];
+  const value = sec.maps.map(([name, mode]) => `${MODE[mode]} ${name}`).join('\n');
+  return [{ name: `🗺️ ${sec.title}`, value, inline: false }];
 }
 
-// Tout le message des maps est dans un embed (texte + image). Le ping reste dans le contenu,
-// pour que la notification parte.
 function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
   const sentUnix = Math.floor(sentAt.getTime() / 1000);
   const embed = new EmbedBuilder()
@@ -44,4 +54,4 @@ function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
   return { content: roleId ? `||<@&${roleId}>||` : '', embeds: [embed] };
 }
 
-module.exports = { buildMapsMessage, buildMapsPayload, MAPS_LINES };
+module.exports = { buildMapsPayload, MAPS_LINES, roundMapsField };
