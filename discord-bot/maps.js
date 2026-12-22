@@ -34,10 +34,11 @@ function buildMapsMessage(roleId) {
 
 // Tout le message des maps est dans un embed (texte + image). Le ping reste dans le contenu,
 // pour que la notification parte.
-function buildMapsPayload(roleId, imageRef = null) {
+function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
+  const sentUnix = Math.floor(sentAt.getTime() / 1000);
   const embed = new EmbedBuilder()
     .setColor(0xffffff)
-    .setDescription(MAPS_LINES.join('\n'));
+    .setDescription(`${MAPS_LINES.join('\n')}\n\n-# Maps sent <t:${sentUnix}:t>`);
   if (imageRef) embed.setImage(imageRef);
   // Ping en spoiler, pour l'esthétique (il notifie quand même).
   return { content: roleId ? `||<@&${roleId}>||` : '', embeds: [embed] };
