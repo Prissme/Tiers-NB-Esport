@@ -18,7 +18,8 @@ const {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder
 } = require('discord.js');
-const { renderBracketPng } = require('./bracket/bracket');
+const { renderBracketPng, renderBracketFromMatches } = require('./bracket/bracket');
+const { roundMapsField } = require('./maps');
 const { findTournamentPingRole, onTeamWithdrawn } = require('./roles');
 const { nextBrusselsStart } = require('./prescup');
 const registration = require('./registration');
@@ -112,9 +113,22 @@ async function createTestTournament(guild, channel) {
 
 // Image du bracket de test, à partir du round 1 du tournoi de test.
 async function testBracketPng(guildId) {
-  const round1 = (await getMatches(testScope(guildId))).filter((m) => m.round === 1);
-  const names = round1.flatMap((m) => [m.a_name, m.b_name]);
-  return renderBracketPng(names, 'PRISSCUP');
+  return renderBracketFromMatches(await getMatches(testScope(guildId)), 'PRISSCUP BRACKET');
+}
+
+// Renvoie le bracket à jour dans le salon du tournoi (après chaque résultat).
+async function postBracket(guild, st) {
+  const channel = await tournamentChannel(guild, st);
+  const png = await renderBracketFromMatches(await getMatches(st.guild_id), 'PRISSCUP BRACKET');
+  const embed = new EmbedBuilder()
+    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
+    .setColor(0x2b5cff)
+    .setImage('attachment://bracket.png');
+  await channel.send({
+    embeds: [embed],
+    files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
+    allowedMentions: { parse: [] }
+  });
 }
 const isAdmin = (i) => i.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild) ?? false;
 
@@ -352,13 +366,8 @@ async function sendChatWelcome(chat, guild, { ping = true } = {}) {
 async function pingMatch(guild, st, match) {
   const channel = await tournamentChannel(guild, st);
   const test = isTestState(st);
-  const roleA = test ? null : await roleFor(guild, match.a_key);
-  const roleB = test ? null : await roleFor(guild, match.b_key);
-  const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
-  await channel.send({
-    content: `${teamLabel(roleA, match.a_name, test)} vs ${teamLabel(roleB, match.b_name, test)} — go ${ROUND_NAMES[match.round]}`,
-    allowedMentions: { roles }
-  });
+  const members = await membersFor(guild, [match.a_key, match.b_key]);
+  await sendMatchLaunch(channel, guild, match, members, test);
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
@@ -384,7 +393,7 @@ async function membersFor(guild, teamKeys) {
 }
 
 // Lancement d'un match du round 1 : message des pings, puis embed avec les membres et l'heure du report.
-async function sendRound1Match(channel, guild, match, members, test = false) {
+async function sendMatchLaunch(channel, guild, match, members, test = false) {
   const roleA = test ? null : await roleFor(guild, match.a_key);
   const roleB = test ? null : await roleFor(guild, match.b_key);
   const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
@@ -409,7 +418,10 @@ async function sendRound1Match(channel, guild, match, members, test = false) {
   const embed = new EmbedBuilder()
     .setColor(0xffffff)
     .setDescription(description)
-    .addFields({ name: 'Report until', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)` });
+    .addFields(
+      { name: 'Report until', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
+      ...roundMapsField(match.round)
+    );
   await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
 }
 
@@ -424,7 +436,7 @@ async function startTournament(guild, st) {
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
   const channel = await tournamentChannel(guild, st);
   for (const match of round1) {
-    await sendRound1Match(channel, guild, match, members, isTestState(st));
+    await sendMatchLaunch(channel, guild, match, members, isTestState(st));
     await markPinged(match);
   }
 }
@@ -432,7 +444,7 @@ async function startTournament(guild, st) {
 // Test du round 1 sans tournoi : matchs fictifs, même format que le vrai lancement.
 async function testRound1Demo(channel) {
   for (const match of demoMatches(channel.guild.id)) {
-    await sendRound1Match(channel, channel.guild, match, new Map());
+    await sendMatchLaunch(channel, channel.guild, { ...match, round: 1 }, new Map());
   }
 }
 
@@ -456,12 +468,14 @@ async function recordResult(guild, st, match, winnerSide, score = null) {
     const channel = await tournamentChannel(guild, st);
     await channel.send({ content: `🏆 **${winner.name}** wins the PrissCup!`, allowedMentions: { parse: [] } });
     await setState(st.guild_id, { status: 'done' });
+    await postBracket(guild, st);
     return;
   }
 
   const sideNext = match.idx % 2 === 0 ? 'a' : 'b';
   await placeInSlot(guild, st, match.round + 1, Math.floor(match.idx / 2), sideNext, winner);
   if (match.round === 3) await placeInSlot(guild, st, 5, 0, sideNext, loser);
+  await postBracket(guild, st);
 }
 
 // Menu /report dodge : équipes des matchs non terminés qui ont un adversaire connu.
