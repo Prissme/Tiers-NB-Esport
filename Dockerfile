@@ -62,7 +62,7 @@ FROM node:20-alpine AS runner
 WORKDIR /app
 
 # Python + Pillow : utilisés par discord-bot/bracket/render_bracket.py (rendu des brackets)
-RUN apk add --no-cache python3 py3-pillow \
+RUN apk add --no-cache python3 py3-pillow ttf-dejavu \
  && python3 -c "import PIL; print('Pillow', PIL.__version__)"
 
 # Environnement
