@@ -14,6 +14,7 @@ const {
   AttachmentBuilder,
   ChannelType,
   EmbedBuilder,
+  escapeMarkdown,
   Events,
   MessageFlags,
   PermissionsBitField,
@@ -493,6 +494,36 @@ async function placeInSlot(guild, st, round, idx, side, team) {
   if (updated.a_key && updated.b_key && !updated.pinged && round >= 2) await pingMatch(guild, st, updated);
 }
 
+// Pseudos des joueurs d'une équipe (titulaires puis remplaçants), pour l'embed de victoire.
+// Ne bloque jamais l'enregistrement du résultat : en cas d'erreur, la liste est vide.
+async function playerNamesFor(guild, teamKey) {
+  try {
+    const { data: channels, error: chError } = await state.sb.from('registration_channels').select('channel_id').eq('guild_id', guild.id);
+    if (chError) throw chError;
+    const channelIds = (channels || []).map((c) => c.channel_id);
+    if (channelIds.length === 0) return [];
+    const { data, error } = await state.sb
+      .from('registration_entries')
+      .select('player_ids, sub_ids')
+      .in('channel_id', channelIds)
+      .eq('status', 'validated')
+      .eq('team_key', teamKey);
+    if (error) throw error;
+    const ids = [...new Set((data || []).flatMap((row) => [...(row.player_ids || []), ...(row.sub_ids || [])]))];
+    const names = await Promise.all(ids.map(async (id) => {
+      const member = await guild.members.fetch(id).catch(() => null);
+      // Joueur parti du serveur : on retombe sur son nom de compte
+      const user = member ? null : await state.client.users.fetch(id).catch(() => null);
+      const name = member?.displayName ?? user?.username;
+      return name ? escapeMarkdown(name) : null;
+    }));
+    return names.filter(Boolean);
+  } catch (err) {
+    state.warn('Pseudos de l\'équipe gagnante indisponibles:', err?.message || err);
+    return [];
+  }
+}
+
 // Vainqueur -> round suivant. Perdant des demies -> petite finale.
 // Enregistre un résultat (score 2-0 / 2-1, ou forfait) et renvoie le bracket à jour, résultat inclus.
 async function recordResult(guild, st, match, winnerSide, { score = null, forfeit = false } = {}) {
@@ -504,12 +535,25 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   const round = ROUND_NAMES[match.round].toUpperCase();
   await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
 
+  const names = await playerNamesFor(guild, winner.key);
+  const roster = names.length ? `\n\n**Players**\n${names.map((n) => `• ${n}`).join('\n')}` : '';
+
   if (match.round === 4) {
     await setState(st.guild_id, { status: 'done' });
     await postBracket(guild, st, {
       title: `🏆 ${W} WINS THE PRISSCUP`,
-      description: score ? `Final: ${score}` : 'Final result',
+      description: `${score ? `Final: ${score}` : 'Final result'}${roster}`,
       color: 0xf1c40f
+    });
+    return;
+  }
+
+  // Petite finale : aucun round suivant, on affiche seulement le résultat.
+  if (match.round === 5) {
+    await postBracket(guild, st, {
+      title: `🥉 ${W} TAKES THIRD PLACE`,
+      description: `${score ? `${score} vs ${L}` : `${L} forfeits`}${roster}`,
+      color: 0xcd7f32
     });
     return;
   }
@@ -519,8 +563,8 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   if (match.round === 3) await placeInSlot(guild, st, 5, 0, sideNext, loser);
 
   const result = forfeit
-    ? { title: `FORFEIT · ${round}`, description: `# ${L} FORFEITS\n## ${W} ADVANCES`, color: 0xe74c3c }
-    : { title: `RESULT · ${round}`, description: `# ${W} WINS ${score}\n## vs ${L}`, color: 0x2ecc71 };
+    ? { title: `FORFEIT · ${round}`, description: `# ${L} FORFEITS\n## ${W} ADVANCES${roster}`, color: 0xe74c3c }
+    : { title: `RESULT · ${round}`, description: `# ${W} WINS ${score}\n## vs ${L}${roster}`, color: 0x2ecc71 };
   await postBracket(guild, st, result);
 }
 
