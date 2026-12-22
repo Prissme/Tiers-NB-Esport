@@ -27,7 +27,8 @@ const STEPS = [
   { id: 'chat', label: 'Tournament Chat (S-5 min)', detail: 'Crée le salon tournament-chat' },
   { id: 'round1', label: 'Lancement du round 1', detail: 'Pings et embeds des 8 matchs du round 1' },
   { id: 'dodge', label: '/report dodge', detail: 'Forfait sur le tournoi de test : fait avancer le bracket' },
-  { id: 'score', label: '/report score', detail: 'Résultat 2-0 / 2-1 sur le tournoi de test : fait avancer le bracket' }
+  { id: 'score', label: '/report score', detail: 'Résultat 2-0 / 2-1 sur le tournoi de test : fait avancer le bracket' },
+  { id: 'reset', label: 'Reset tournoi de test', detail: 'Supprime le tournoi de test (le vrai tournoi n\'est jamais touché)' }
 ];
 
 function buildPanel() {
@@ -67,6 +68,7 @@ async function runBracket(channel) {
     .addFields(scheduleFields(new Date()))
     .setImage('attachment://bracket.png');
   await channel.send({
+    content: '||@tournament ping||', // texte seul en test
     embeds: [embed],
     files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
     allowedMentions: { parse: [] }
@@ -104,6 +106,11 @@ async function handleButton(interaction) {
 
   await interaction.deferReply(ephemeral);
   try {
+    if (step === 'reset') {
+      await tournament.resetTestTournament(interaction.guildId);
+      await interaction.editReply({ content: '✅ Tournoi de test supprimé. Relance « Bracket » pour en créer un nouveau.' });
+      return;
+    }
     if (step === 'bracket') await runBracket(interaction.channel);
     else if (step === 'maps') await runMaps(interaction.channel);
     else {
