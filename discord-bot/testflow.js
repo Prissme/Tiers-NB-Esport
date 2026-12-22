@@ -15,16 +15,17 @@ const {
 const { renderBracketPng } = require('./bracket/bracket');
 const { buildMapsMessage } = require('./maps');
 const { findTournamentPingRole } = require('./roles');
+const tournament = require('./tournament');
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
 
 const STEPS = [
   { id: 'bracket', label: 'Bracket (test)', ready: true, detail: 'Bracket aléatoire en image, ping du rôle tournament ping' },
   { id: 'maps', label: 'Maps (S-2h)', ready: true, detail: 'Annonce des maps, ping du rôle, réaction ✅' },
-  { id: 'checkin', label: 'Check-in (S-1h)', ready: false, detail: 'À venir' },
-  { id: 'chat', label: 'Tournament Chat (S-5 min)', ready: false, detail: 'À venir' },
-  { id: 'round1', label: 'Lancement du round 1', ready: false, detail: 'À venir' },
-  { id: 'dodge', label: '/report dodge', ready: false, detail: 'À venir' }
+  { id: 'checkin', label: 'Check-in (S-1h)', ready: true, detail: 'Ouvre le check-in (ping + ✅) dans le salon de setup' },
+  { id: 'chat', label: 'Tournament Chat (S-5 min)', ready: true, detail: 'Crée le salon tournament-chat (lecture seule sauf tournament ping)' },
+  { id: 'round1', label: 'Lancement du round 1', ready: true, detail: 'Ping 2 à 2 les rôles d\'équipe du round 1' },
+  { id: 'dodge', label: '/report dodge (menu)', ready: true, detail: 'Ouvre le menu de forfait' }
 ];
 
 function buildPanel() {
@@ -120,9 +121,18 @@ async function handleButton(interaction) {
 
   await interaction.deferReply(ephemeral);
   try {
-    if (step === 'bracket') await runBracketStep(interaction.channel);
-    if (step === 'maps') await runMapsStep(interaction.channel);
-    await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
+    if (step === 'bracket') {
+      await runBracketStep(interaction.channel);
+      await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
+    } else if (step === 'maps') {
+      await runMapsStep(interaction.channel);
+      await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
+    } else if (step === 'dodge') {
+      await tournament.showDodgeMenu(interaction);
+    } else {
+      await tournament.testStep(step, interaction.channel);
+      await interaction.editReply({ content: `✅ Étape « ${def.label} » testée.` });
+    }
   } catch (err) {
     state.errorLog(`/testflow ${step} failed:`, err);
     await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}` });
