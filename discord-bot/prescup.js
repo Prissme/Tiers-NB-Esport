@@ -1,8 +1,9 @@
 'use strict';
 
-// /setup prescup : fixe l'heure de début (heure belge) du tournoi quotidien.
-// 4 h avant le début, le bot ping le rôle « tournament ping » et poste le bracket
-// avec deux horodatages : maps (+2 h après l'annonce) et check-in (+3 h après l'annonce).
+// /setup tournament : fixe l'heure de début (heure belge) du tournoi quotidien.
+// 4 h avant le début, si le nombre d'équipes validées atteint le max de /registration, le bot
+// tire le bracket et l'annonce. Sinon il attend : l'admin le fait avec /start bracket.
+// Maps à H-2, check-in à H-1.
 
 const { findTournamentPingRole } = require('./roles');
 const { buildMapsPayload } = require('./maps');
@@ -16,11 +17,8 @@ const {
 
 const TIMEZONE = 'Europe/Brussels';
 const ANNOUNCE_BEFORE_MS = 4 * 60 * 60 * 1000;
-const MAPS_AFTER_ANNOUNCE_MS = 2 * 60 * 60 * 1000;
-const CHECKIN_AFTER_ANNOUNCE_MS = 3 * 60 * 60 * 1000;
 const MAPS_BEFORE_MS = 2 * 60 * 60 * 1000;
-const MAPS_BEFORE_MS_AFTER_POST = 2 * 60 * 60 * 1000;
-const CHECKIN_AFTER_POST_MS = 3 * 60 * 60 * 1000;
+const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
 const TICK_MS = 60 * 1000;
 const PING_ROLE_NAME = 'tournament ping';
 
@@ -95,18 +93,17 @@ async function latestBracket(guildId) {
 
 // ─── Annonce ────────────────────────────────────────────────────────────────
 
-// Champs horaires de l'annonce du bracket : maps à H-2, check-in à H-1 (par rapport au début).
-// Champs de l'embed bracket : maps 2 h après la publication, check-in 3 h après.
-function scheduleFields(postedAt = new Date()) {
-  const mapsAt = new Date(postedAt.getTime() + MAPS_BEFORE_MS_AFTER_POST);
-  const checkinAt = new Date(postedAt.getTime() + CHECKIN_AFTER_POST_MS);
+// Champs de l'embed bracket : maps à H-2, check-in à H-1 (par rapport au début).
+function scheduleFields(start) {
+  const mapsAt = new Date(start.getTime() - MAPS_BEFORE_MS);
+  const checkinAt = new Date(start.getTime() - CHECKIN_BEFORE_MS);
   return [
     { name: '<:map_maker_icon:1584852221642805359> Maps sent', value: `<t:${unix(mapsAt)}:R> (<t:${unix(mapsAt)}:t>)`, inline: true },
     { name: '<:icon_quest:1584856936871108631> Check-in starts', value: `<t:${unix(checkinAt)}:R> (<t:${unix(checkinAt)}:t>)`, inline: true }
   ];
 }
 
-// Heure de début du prochain tournoi (d'après /setup prescup), ou dans 4 h si pas configuré.
+// Heure de début du prochain tournoi (d'après /setup tournament), ou dans 4 h si pas configuré.
 async function nextStartFor(guildId) {
   const { data, error } = await state.sb.from('prescup_config').select('start_hour').eq('guild_id', guildId).maybeSingle();
   if (error) throw error;
@@ -126,7 +123,7 @@ async function announce(cfg, start) {
   const embed = new EmbedBuilder()
     .setDescription(`# PRISSCUP BRACKET <:info:1584843422102065162>\nThe tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
     .setColor(0xffc440)
-    .addFields(scheduleFields(new Date()));
+    .addFields(scheduleFields(start));
   const files = [];
   if (bracket?.image_base64) {
     files.push(new AttachmentBuilder(Buffer.from(bracket.image_base64, 'base64'), { name: 'bracket.png' }));
@@ -142,7 +139,7 @@ async function announce(cfg, start) {
   state.log(`[Prescup] Annonce envoyée pour ${start.toISOString()} (guild ${cfg.guild_id}).`);
 }
 
-// Image des annonces check-in et maps : celle de /setup prescup si fournie,
+// Image des annonces check-in et maps : celle de /setup tournament si fournie,
 // sinon l'image du salon d'inscription (/registration).
 async function announcementImage(guildId) {
   const { data: cfg, error } = await state.sb.from('prescup_config').select('image_base64').eq('guild_id', guildId).maybeSingle();
@@ -157,13 +154,20 @@ async function announcementImage(guildId) {
   return { files: [], imageRef: null };
 }
 
+// Max d'équipes choisi avec /registration (16 par défaut).
+async function bracketSize(guildId) {
+  const { data, error } = await state.sb.from('registration_channels').select('*').eq('guild_id', guildId).limit(1).maybeSingle();
+  if (error) throw error;
+  return data?.max_teams || 16;
+}
+
 async function postMaps(cfg) {
   const guild = await state.client.guilds.fetch(cfg.guild_id);
   const channel = await state.client.channels.fetch(cfg.channel_id);
   const role = await findTournamentPingRole(guild);
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, maps sans ping.`);
   const image = await announcementImage(cfg.guild_id);
-  const payload = buildMapsPayload(role?.id, image.imageRef);
+  const payload = buildMapsPayload(role?.id, image.imageRef, new Date(), await bracketSize(cfg.guild_id));
   const msg = await channel.send({
     content: payload.content || null,
     embeds: payload.embeds,
@@ -185,7 +189,10 @@ async function tick() {
 
       const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
       if (now >= announceAt && new Date(cfg.setup_at) <= announceAt && !sameStart(cfg.last_announced_start)) {
-        await announce(cfg, start);
+        // Une seule vérification à H-4 : complet = tirage + annonce, sinon on attend l'admin.
+        // (require ici : tournament.js charge déjà ce module)
+        const done = await require('./tournament').autoDraw(cfg, start);
+        if (!done) state.log(`[Prescup] H-4 : bracket non tiré automatiquement (guild ${cfg.guild_id}).`);
         const { error } = await state.sb.from('prescup_config').update({ last_announced_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
         if (error) throw error;
       }
@@ -202,7 +209,7 @@ async function tick() {
   }
 }
 
-// ─── Commande /setup prescup ────────────────────────────────────────────────
+// ─── Commande /setup tournament ────────────────────────────────────────────────
 
 async function handleSetupSlash(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
@@ -212,13 +219,14 @@ async function handleSetupSlash(interaction) {
   }
 
   const sub = interaction.options.getSubcommand();
-  if (sub !== 'prescup') {
+  if (sub !== 'tournament') {
     await interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
     return;
   }
 
   const hour = interaction.options.getInteger('hour', true);
   const image = interaction.options.getAttachment('image');
+  const edition = interaction.options.getInteger('edition');
   if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
     await interaction.reply({ content: '❌ L\'heure doit être un entier entre 0 et 23 (heure belge).', ...ephemeral });
     return;
@@ -253,6 +261,7 @@ async function handleSetupSlash(interaction) {
     };
     // Sans nouvelle image, on garde celle déjà enregistrée (colonne non envoyée).
     if (imageBase64) row.image_base64 = imageBase64;
+    if (edition !== null) row.edition = edition;
     const { error } = await state.sb.from('prescup_config').upsert(
       row,
       { onConflict: 'guild_id' }
@@ -263,12 +272,12 @@ async function handleSetupSlash(interaction) {
     const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
     await interaction.editReply({
       content:
-        `✅ Prescup réglé sur ${String(hour).padStart(2, '0')}:00 (heure belge) dans ce salon.\n` +
+        `✅ Tournoi réglé sur ${String(hour).padStart(2, '0')}:00 (heure belge) dans ce salon.\n` +
         `Prochain tournoi : <t:${unix(start)}:F>\n` +
-        `Annonce (ping + bracket) : <t:${unix(announceAt)}:F>`
+        `Bracket auto (si les équipes sont au complet) : <t:${unix(announceAt)}:F>`
     });
   } catch (err) {
-    state.errorLog('/setup prescup failed:', err);
+    state.errorLog('/setup tournament failed:', err);
     await interaction.editReply({ content: `❌ Erreur : ${err?.message || err}` });
   }
 }
@@ -295,7 +304,7 @@ const slashCommands = [
     default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
     options: [
       {
-        name: 'prescup',
+        name: 'tournament',
         description: 'Règle l\'heure du Daily PrissCup dans ce salon (heure belge)',
         type: ApplicationCommandOptionType.Subcommand,
         options: [
@@ -309,9 +318,16 @@ const slashCommands = [
           },
           {
             name: 'image',
-            description: 'Image des annonces check-in et maps (facultatif, sinon celle de /registration)',
+            description: 'Image des annonces (facultatif, sinon celle de /registration)',
             type: ApplicationCommandOptionType.Attachment,
             required: false
+          },
+          {
+            name: 'edition',
+            description: 'Numéro du prochain Daily PrissCup (ex. 5)',
+            type: ApplicationCommandOptionType.Integer,
+            required: false,
+            min_value: 1
           }
         ]
       }
@@ -327,5 +343,7 @@ module.exports = {
   brusselsToInstant,
   announcementImage,
   scheduleFields,
-  nextStartFor
+  nextStartFor,
+  announce,
+  bracketSize
 };
