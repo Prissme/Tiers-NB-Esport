@@ -38,6 +38,19 @@ const unix = (d) => Math.floor(new Date(d).getTime() / 1000);
 // Tournoi de test : même logique que le vrai, avec un identifiant de serveur dédié (« test:<id> »).
 const TEST_PREFIX = 'test:';
 const testScope = (guildId) => `${TEST_PREFIX}${guildId}`;
+const isTestState = (st) => String(st.guild_id).startsWith(TEST_PREFIX);
+
+// En test : « @tournament ping » en texte, aucune notification. En réel : le vrai rôle.
+function pingLabel(role, test) {
+  if (test) return '@tournament ping';
+  return role ? `<@&${role.id}>` : null;
+}
+
+// Pour une équipe : rôle réel en réel, nom en texte en test.
+function teamLabel(role, name, test) {
+  if (test || !role) return `@${name}`;
+  return `<@&${role.id}>`;
+}
 
 async function stateOfMatch(matchId) {
   const { data, error } = await state.sb.from('tournament_matches').select('guild_id').eq('id', matchId).single();
@@ -224,15 +237,16 @@ async function handleStartSlash(interaction) {
 
 // ─── Check-in ───────────────────────────────────────────────────────────────
 
-function checkinEmbed(closeAt) {
+function checkinEmbed(closeAt, openedAt = new Date()) {
   return new EmbedBuilder()
-    .setTitle('<:icon_quest:1584852226172784660> Check-in')
+    .setTitle('<:icon_quest:1584856936871108631> Check-in')
     .setColor(0x2ecc71)
-    .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+    .setDescription(`React ${CHECK} to this message to check in your team.\nCheck-in started <t:${unix(openedAt)}:t>.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
 }
 
 async function openCheckin(guild, st) {
   const channel = await state.client.channels.fetch(st.channel_id);
+  const test = isTestState(st);
   const role = await findTournamentPingRole(guild);
   const start = new Date(st.start_at);
   const closeAt = new Date(start.getTime() - CHECKIN_CLOSE_BEFORE_MS);
@@ -240,10 +254,10 @@ async function openCheckin(guild, st) {
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await channel.send({
-    content: role ? `<@&${role.id}>` : null,
+    content: pingLabel(role, test),
     embeds: [embed],
     files: image.files,
-    allowedMentions: { roles: role ? [role.id] : [] }
+    allowedMentions: { roles: !test && role ? [role.id] : [] }
   });
   await msg.react(CHECK);
   await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id });
@@ -307,27 +321,27 @@ async function createChatChannel(guild, st, regChannelObj) {
   if (tp) overwrites.push({ id: tp.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] });
 
   const chat = await guild.channels.create({
-    name: 'tournament-chat',
+    name: isTestState(st) ? 'tournament-chat-test' : 'tournament-chat',
     type: ChannelType.GuildText,
     parent: regChannelObj?.parentId ?? null,
     permissionOverwrites: overwrites,
     reason: 'Prissme: tournoi'
   });
-  await sendChatWelcome(chat, guild);
+  await sendChatWelcome(chat, guild, { ping: !isTestState(st) });
   await setState(st.guild_id, { chat_channel_id: chat.id });
   return chat;
 }
 
 async function sendChatWelcome(chat, guild, { ping = true } = {}) {
-  const tp = ping ? await findTournamentPingRole(guild) : null;
+  const tp = await findTournamentPingRole(guild);
   const image = await announcementImage(guild.id);
   const embed = chatWelcomeEmbed();
   if (image.imageRef) embed.setImage(image.imageRef);
   const msg = await chat.send({
-    content: tp ? `<@&${tp.id}>` : null,
+    content: pingLabel(tp, !ping),
     embeds: [embed],
     files: image.files,
-    allowedMentions: { roles: tp ? [tp.id] : [] }
+    allowedMentions: { roles: ping && tp ? [tp.id] : [] }
   });
   await msg.react(CHECK);
   return msg;
@@ -337,11 +351,12 @@ async function sendChatWelcome(chat, guild, { ping = true } = {}) {
 
 async function pingMatch(guild, st, match) {
   const channel = await tournamentChannel(guild, st);
-  const roleA = await roleFor(guild, match.a_key);
-  const roleB = await roleFor(guild, match.b_key);
+  const test = isTestState(st);
+  const roleA = test ? null : await roleFor(guild, match.a_key);
+  const roleB = test ? null : await roleFor(guild, match.b_key);
   const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
   await channel.send({
-    content: `${mention(roleA, match.a_name)} vs ${mention(roleB, match.b_name)} — go ${ROUND_NAMES[match.round]}`,
+    content: `${teamLabel(roleA, match.a_name, test)} vs ${teamLabel(roleB, match.b_name, test)} — go ${ROUND_NAMES[match.round]}`,
     allowedMentions: { roles }
   });
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
@@ -369,12 +384,12 @@ async function membersFor(guild, teamKeys) {
 }
 
 // Lancement d'un match du round 1 : message des pings, puis embed avec les membres et l'heure du report.
-async function sendRound1Match(channel, guild, match, members) {
-  const roleA = await roleFor(guild, match.a_key);
-  const roleB = await roleFor(guild, match.b_key);
+async function sendRound1Match(channel, guild, match, members, test = false) {
+  const roleA = test ? null : await roleFor(guild, match.a_key);
+  const roleB = test ? null : await roleFor(guild, match.b_key);
   const roles = [roleA, roleB].filter(Boolean).map((r) => r.id);
   await channel.send({
-    content: `${mention(roleA, match.a_name)} ${mention(roleB, match.b_name)}`,
+    content: `${teamLabel(roleA, match.a_name, test)} ${teamLabel(roleB, match.b_name, test)}`,
     allowedMentions: { roles }
   });
 
@@ -409,7 +424,7 @@ async function startTournament(guild, st) {
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
   const channel = await tournamentChannel(guild, st);
   for (const match of round1) {
-    await sendRound1Match(channel, guild, match, members);
+    await sendRound1Match(channel, guild, match, members, isTestState(st));
     await markPinged(match);
   }
 }
