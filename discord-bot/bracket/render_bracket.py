@@ -20,12 +20,12 @@ THIN_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ]
 
-W, H = 1600, 1120
+W, H = 1520, 960
 BOX_W, ROW_H = 300, 38
 BOX_H = ROW_H * 2
 GAP = 26
 COL_X = [40, 420, 800, 1180]
-TOP = 200
+TOP = 130
 ROUND_SIZES = {1: 8, 2: 4, 3: 2, 4: 1, 5: 1}
 HEADS = ["ROUND 1", "QUARTER-FINALS", "SEMI-FINALS", "FINAL"]
 
@@ -85,8 +85,6 @@ def render(matches, title, out_path):
     f_team = load_font(NAME_FONT_CANDIDATES, 24)
     f_tbd = load_font(THIN_FONT_CANDIDATES, 22, weight=300)
 
-    d.text((40, 38), title, font=f_title, fill=TEXT)
-    d.text((40, 100), "Random draw · Single elimination · Third place game", font=f_sub, fill=DIM)
     for x, h in zip(COL_X, HEADS):
         d.text((x, TOP - 46), h, font=f_head, fill=ACCENT)
 
