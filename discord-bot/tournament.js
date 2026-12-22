@@ -133,11 +133,11 @@ async function testBracketPng(guildId) {
 async function postBracket(guild, st, result = null) {
   const channel = await tournamentChannel(guild, st);
   const png = await renderBracketFromMatches(await getMatches(st.guild_id), 'PRISSCUP BRACKET');
+  const header = '# PRISSCUP BRACKET <:info:1584843422102065162>';
   const embed = new EmbedBuilder()
-    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(result?.color ?? 0x2b5cff)
+    .setDescription(result ? `${header}\n**${result.title}**\n${result.description}` : header)
     .setImage('attachment://bracket.png');
-  if (result) embed.setDescription(`**${result.title}**\n${result.description}`);
   await channel.send({
     embeds: [embed],
     files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
