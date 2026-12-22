@@ -309,9 +309,9 @@ async function handleReportSlashAny(interaction) {
   return interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
 }
 
-async function showDodgeMenu(interaction) {
+async function showDodgeMenu(interaction, override = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
-  const matches = (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
+  const matches = override ?? (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
   const options = [];
   for (const m of matches) {
     options.push(new StringSelectMenuOptionBuilder().setLabel(`${m.a_name} (${ROUND_NAMES[m.round]})`).setValue(`${m.id}:a`));
@@ -327,9 +327,9 @@ async function showDodgeMenu(interaction) {
 }
 
 // /report score : match en cours -> vainqueur -> 2-0 ou 2-1. Chaque étape est un menu.
-async function showScoreMenu(interaction) {
+async function showScoreMenu(interaction, override = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
-  const matches = (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
+  const matches = override ?? (await getMatches(interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
   if (matches.length === 0) return interaction.reply({ content: 'Aucun match en cours avec deux équipes connues.', ...ephemeral });
   const menu = new StringSelectMenuBuilder()
     .setCustomId('tournament:score:match')
@@ -434,10 +434,63 @@ async function tick() {
 
 // ─── Testflow ───────────────────────────────────────────────────────────────
 
+// Matchs fictifs (16 équipes tirées au hasard) pour tester sans tournoi.
+// Rien n'est écrit en base : les menus de démo répondent « démo ».
+function demoMatches() {
+  const names = Array.from({ length: 16 }, (_, i) => `Demo team ${i + 1}`).sort(() => Math.random() - 0.5);
+  return Array.from({ length: 8 }, (_, i) => ({
+    id: `demo-${i}`, round: 1, idx: i, status: 'pending',
+    a_key: `demo-${2 * i}`, a_name: names[2 * i],
+    b_key: `demo-${2 * i + 1}`, b_name: names[2 * i + 1]
+  }));
+}
+
+async function hasTournament(guildId) {
+  return Boolean(await getState(guildId));
+}
+
+async function testDemo(step, channel) {
+  const guild = channel.guild;
+  const demo = demoMatches();
+  if (step === 'checkin') {
+    const msg = await channel.send({
+      embeds: [new EmbedBuilder().setTitle('✅ Check-in (démo)').setColor(0x2ecc71)
+        .setDescription(`React ${CHECK} to check in. (Démo : aucune équipe n'est retirée.)`)],
+      allowedMentions: { parse: [] }
+    });
+    await msg.react(CHECK);
+    return;
+  }
+  if (step === 'chat') {
+    const tp = await findTournamentPingRole(guild);
+    const chat = await guild.channels.create({
+      name: 'tournament-chat-test',
+      type: ChannelType.GuildText,
+      parent: channel.parentId ?? null,
+      permissionOverwrites: [
+        { id: guild.roles.everyone.id, allow: [PermissionsBitField.Flags.ViewChannel], deny: [PermissionsBitField.Flags.SendMessages] },
+        { id: state.client.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
+        ...(tp ? [{ id: tp.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] }] : [])
+      ],
+      reason: 'Prissme: test du flow'
+    });
+    const msg = await chat.send({ content: 'Are you ready starting soon? (démo)', allowedMentions: { parse: [] } });
+    await msg.react(CHECK);
+    await channel.send({ content: `Salon de démo créé : ${chat}. Supprime-le quand tu as fini.`, allowedMentions: { parse: [] } });
+    return;
+  }
+  if (step === 'round1') {
+    const lines = demo.map((m) => `${m.a_name} vs ${m.b_name} — go round 1`);
+    await channel.send({ content: `**[DÉMO, aucun ping]**\n${lines.join('\n')}`, allowedMentions: { parse: [] } });
+    return;
+  }
+  throw new Error('Étape inconnue.');
+}
+
 async function testStep(step, channel) {
   const guild = channel.guild;
   const st = await getState(guild.id);
-  if (!st) throw new Error('Pas de tournoi tiré : lance /start bracket d\'abord.');
+  if (!st) return testDemo(step, channel);
   if (step === 'checkin') return openCheckin(guild, st);
   if (step === 'chat') return createChatChannel(guild, st, await state.client.channels.fetch(await registrationChannelId(guild.id)).catch(() => null));
   if (step === 'round1') return startTournament(guild, st);
@@ -454,6 +507,11 @@ function attach({ client, supabase, log, warn, errorLog }) {
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isStringSelectMenu() || !interaction.customId.startsWith('tournament:')) return;
     const id = interaction.customId;
+    const values = interaction.values || [];
+    if (id.includes('demo-') || values.some((v) => String(v).startsWith('demo-'))) {
+      interaction.update({ content: '🧪 Démo : rien n\'a été enregistré.', components: [] }).catch(() => {});
+      return;
+    }
     let handler = null;
     if (id === 'tournament:dodge') handler = handleDodgeSelect;
     else if (id === 'tournament:score:match') handler = handleScoreMatch;
@@ -496,6 +554,9 @@ module.exports = {
   handleStartSlash,
   handleReportSlash: handleReportSlashAny,
   showDodgeMenu,
+  showScoreMenu,
+  demoMatches,
+  hasTournament,
   testStep,
   nextSlotFor: (round, idx) => ({ winner: round === 4 ? null : { round: round + 1, idx: Math.floor(idx / 2), side: idx % 2 === 0 ? 'a' : 'b' }, loser: round === 3 ? { round: 5, idx: 0, side: idx % 2 === 0 ? 'a' : 'b' } : null })
 };
