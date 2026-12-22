@@ -432,15 +432,19 @@ async function markPinged(match) {
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
-async function startTournament(guild, st, channelOverride = null) {
+// Lance le round 1. En test, on peut le relancer autant de fois qu'on veut (force).
+// Renvoie le nombre de matchs envoyés.
+async function startTournament(guild, st, channelOverride = null, { force = false } = {}) {
   await setState(st.guild_id, { status: 'live' });
-  const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && !m.pinged);
+  const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && (force || !m.pinged));
+  if (round1.length === 0) return 0;
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
   const channel = channelOverride ?? (await tournamentChannel(guild, st));
   for (const match of round1) {
     await sendMatchLaunch(channel, guild, match, members, isTestState(st));
     await markPinged(match);
   }
+  return round1.length;
 }
 
 // Test du round 1 sans tournoi : matchs fictifs, même format que le vrai lancement.
@@ -727,7 +731,7 @@ async function testStep(step, channel) {
   if (step === 'checkin') return openCheckin(guild, st);
   if (step === 'close') return closeCheckin(guild, st);
   if (step === 'chat') return createChatChannel(guild, st, await state.client.channels.fetch(await registrationChannelId(guild.id)).catch(() => null));
-  if (step === 'round1') return startTournament(guild, st, channel);
+  if (step === 'round1') return startTournament(guild, st, channel, { force: isTestState(st) });
   throw new Error('Étape inconnue.');
 }
 
