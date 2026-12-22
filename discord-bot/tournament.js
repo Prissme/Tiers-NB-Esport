@@ -243,8 +243,8 @@ async function createChatChannel(guild, st, regChannelObj) {
   return chat;
 }
 
-async function sendChatWelcome(chat, guild) {
-  const tp = await findTournamentPingRole(guild);
+async function sendChatWelcome(chat, guild, { ping = true } = {}) {
+  const tp = ping ? await findTournamentPingRole(guild) : null;
   const image = await announcementImage(guild.id);
   const embed = chatWelcomeEmbed();
   if (image.imageRef) embed.setImage(image.imageRef);
@@ -478,7 +478,7 @@ function demoMatches(guildId) {
 function chatWelcomeEmbed() {
   return new EmbedBuilder()
     .setTitle('Are you ready?')
-    .setDescription('Starting soon!')
+    .setDescription('<:info:1584843422102065162> Starting soon!')
     .setColor(0x2b5cff);
 }
 
@@ -490,8 +490,8 @@ async function testDemo(step, channel) {
   const guild = channel.guild;
   if (step === 'checkin') {
     const image = await announcementImage(guild.id);
-    const embed = new EmbedBuilder().setTitle('✅ Check-in (démo)').setColor(0x2ecc71)
-      .setDescription(`React ${CHECK} to check in. (Démo : aucune équipe n'est retirée.)`);
+    const embed = new EmbedBuilder().setTitle('✅ Check-in (demo)').setColor(0x2ecc71)
+      .setDescription(`React ${CHECK} to check in. (Demo: no team will be removed.)`);
     if (image.imageRef) embed.setImage(image.imageRef);
     const msg = await channel.send({ embeds: [embed], files: image.files, allowedMentions: { parse: [] } });
     await msg.react(CHECK);
@@ -510,7 +510,7 @@ async function testDemo(step, channel) {
       ],
       reason: 'Prissme: test du flow'
     });
-    await sendChatWelcome(chat, guild);
+    await sendChatWelcome(chat, guild, { ping: false });
     await channel.send({ content: `Salon de démo créé : ${chat}. Supprime-le quand tu as fini.`, allowedMentions: { parse: [] } });
     return;
   }
