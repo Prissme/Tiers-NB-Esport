@@ -1696,7 +1696,7 @@ async function sendResultLines(lines, send) {
   }
 }
 
-async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ignoreMessageId, reply, send }) {
+async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ignoreMessageId, reply, send, registrations: knownRegistrations = null }) {
   if (!cupName) {
     return reply('Usage : `!applyresults <nom du tournoi> [confirm]` avec le JSON (ou `/applyresults`).');
   }
@@ -1721,7 +1721,7 @@ async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ig
     return reply('❌ Aucune saison active.');
   }
 
-  const registrations = await buildRegistrationTeamMap(channel, ignoreMessageId);
+  const registrations = knownRegistrations ?? (await buildRegistrationTeamMap(channel, ignoreMessageId));
   const unmatched = [];
   const plan = [];
   for (const row of results) {
@@ -1831,9 +1831,9 @@ async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ig
     : [];
 
   if (!confirm) {
-    await reply(`**Aperçu « ${cupName} »** — ${changes.length} joueur(s) concerné(s). Relance avec \`confirm\` pour appliquer.`);
+    await reply(`**Aperçu « ${cupName} »** — ${changes.length} joueur(s) concerné(s). ${knownRegistrations ? 'Valide avec le bouton ci-dessous.' : 'Relance avec `confirm` pour appliquer.'}`);
     await sendResultLines([...summaryLines, ...warnings], send);
-    return;
+    return 'preview';
   }
 
   const newChanges = changes.filter((change) => change.isNew);
@@ -1986,6 +1986,11 @@ async function loadRegistrationTeams(channel, ignoreMessageId) {
     teams.push({ url: msg.url, label: teamLabelFromContent(msg.content), pingIds });
   }
 
+  return attachTeamTiers(teams);
+}
+
+// Ajoute à chaque équipe { label, pingIds } son tier moyen et la liste des joueurs sans tier.
+async function attachTeamTiers(teams) {
   const allDiscordIds = [...new Set(teams.flatMap((team) => team.pingIds))];
   const tierByDiscordId = new Map();
   if (allDiscordIds.length > 0) {
@@ -2196,6 +2201,88 @@ async function handleCheckTeamsSlash(interaction) {
   }
 }
 
+// ─── /validatetournament : choix parmi les tournois actifs (aucun JSON à fournir) ──
+const VALIDATE_TIMEOUT_MS = 5 * 60 * 1000;
+const VALIDATE_TOTAL_MATCHES = 16;
+
+// Nom unique du tournoi, dérivé de sa date de début (heure belge).
+const tournamentCupName = (startAt) =>
+  `PrissCup ${new Date(startAt).toLocaleDateString('fr-BE', { timeZone: 'Europe/Brussels', day: '2-digit', month: '2-digit', year: 'numeric' })}`;
+
+// Tournois du serveur pas encore appliqués (le tournoi de test « test:<id> » est exclu).
+async function loadActiveTournaments(guildId) {
+  const { data: states, error } = await supabase.from('tournament_state').select('*').eq('guild_id', guildId);
+  if (error) throw error;
+  const list = [];
+  for (const st of states || []) {
+    const cupName = tournamentCupName(st.start_at);
+    const { data: applied, error: appliedError } = await supabase
+      .from('lfn_applied_cups')
+      .select('cup_name')
+      .eq('cup_name', cupName)
+      .maybeSingle();
+    if (appliedError) throw appliedError;
+    if (applied) continue;
+
+    const { data: matches, error: matchError } = await supabase
+      .from('tournament_matches')
+      .select('*')
+      .eq('guild_id', st.guild_id)
+      .order('round')
+      .order('idx');
+    if (matchError) throw matchError;
+    const done = (matches || []).filter((m) => m.status === 'done' && m.winner_key).length;
+    list.push({ id: st.guild_id, cupName, matches: matches || [], done });
+  }
+  return list;
+}
+
+// Reconstruit les matchs et les équipes à partir de la base, au format attendu par le calcul des points.
+async function buildTournamentData(guildId, tournamentEntry) {
+  const teamNames = new Map(); // team_key -> nom
+  const matches = tournamentEntry.matches.map((m) => {
+    teamNames.set(m.a_key, m.a_name);
+    teamNames.set(m.b_key, m.b_name);
+    const aWon = m.winner_key === m.a_key;
+    // Score « 2-1 » = sets du vainqueur puis du perdant ; forfait (pas de score) = 0-0
+    const [won, lost] = m.score ? m.score.split('-').map(Number) : [0, 0];
+    return {
+      round: m.round,
+      team1: m.a_name,
+      team2: m.b_name,
+      sets: aWon ? [won, lost] : [lost, won],
+      winner: aWon ? m.a_name : m.b_name
+    };
+  });
+
+  const { data: channels, error: chError } = await supabase.from('registration_channels').select('channel_id').eq('guild_id', guildId);
+  if (chError) throw chError;
+  const { data: entries, error } = await supabase
+    .from('registration_entries')
+    .select('team_key, player_ids, coach_id, manager_id')
+    .in('channel_id', (channels || []).map((c) => c.channel_id))
+    .eq('status', 'validated')
+    .in('team_key', [...teamNames.keys()]);
+  if (error) throw error;
+  const entryByKey = new Map((entries || []).map((row) => [row.team_key, row]));
+
+  const missing = [...teamNames].filter(([key]) => !entryByKey.get(key)?.player_ids?.length).map(([, name]) => name);
+  if (missing.length) {
+    throw new Error(`Inscription validée introuvable pour : ${missing.join(', ')}`);
+  }
+
+  const registrations = new Map(); // nom en minuscules -> joueurs qui reçoivent les points
+  const teams = [];
+  for (const [key, label] of teamNames) {
+    const entry = entryByKey.get(key);
+    const players = entry.player_ids.slice(0, TEAM_TIER_PING_LIMIT);
+    teams.push({ label, pingIds: players });
+    registrations.set(label.toLowerCase(), [...new Set([...players, entry.coach_id, entry.manager_id].filter(Boolean))]);
+  }
+
+  return { matches, registrations, teams: await attachTeamTiers(teams) };
+}
+
 async function handleValidateTournamentSlash(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   if (!interaction.memberPermissions?.has('ManageGuild')) {
@@ -2205,22 +2292,84 @@ async function handleValidateTournamentSlash(interaction) {
 
   await interaction.deferReply(ephemeral);
   const noMentions = { allowedMentions: { parse: [] } };
-  const reply = (content) => interaction.editReply({ content, ...noMentions });
+  const reply = (content) => interaction.editReply({ content, components: [], ...noMentions });
 
   try {
-    await runValidateTournament({
+    const active = await loadActiveTournaments(interaction.guildId);
+    if (active.length === 0) {
+      await reply('Aucun tournoi actif à valider sur ce serveur.');
+      return;
+    }
+
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`vt:select:${interaction.id}`)
+      .setPlaceholder('Tournoi à valider')
+      .addOptions(active.slice(0, 25).map((t) => ({
+        label: t.cupName,
+        value: t.id,
+        description: `${t.done}/${VALIDATE_TOTAL_MATCHES} matchs terminés`
+      })));
+    const message = await interaction.editReply({
+      content: 'Quel tournoi veux-tu valider ?',
+      components: [new ActionRowBuilder().addComponents(menu)]
+    });
+
+    const selection = await message.awaitMessageComponent({ time: VALIDATE_TIMEOUT_MS }).catch(() => null);
+    if (!selection) {
+      await reply('⌛ Temps écoulé, relance `/validatetournament`.');
+      return;
+    }
+    await selection.update({ content: '⏳ Calcul des points…', components: [] });
+
+    const chosen = active.find((t) => t.id === selection.values[0]);
+    if (chosen.done < VALIDATE_TOTAL_MATCHES) {
+      await reply(`❌ « ${chosen.cupName} » n'est pas terminé : ${chosen.done}/${VALIDATE_TOTAL_MATCHES} matchs enregistrés (petite finale comprise). Utilise \`/report score\`.`);
+      return;
+    }
+
+    const { matches, registrations, teams } = await buildTournamentData(interaction.guildId, chosen);
+    const tierValues = new Map(teams.map((team) => [team.label, team.tierValue]));
+    const rows = tournamentPoints.computeTournament({ matches, tierValues });
+    const send = (content) => interaction.followUp({ content, ...ephemeral, ...noMentions });
+    const applyArgs = {
       channel: interaction.channel,
       guild: interaction.guild,
-      cupName: interaction.options.getString('tournoi', true).trim(),
-      raw: interaction.options.getString('json', true),
-      confirm: interaction.options.getBoolean('confirm') === true,
+      cupName: chosen.cupName,
+      raw: null,
+      rows,
+      registrations,
       ignoreMessageId: null,
-      reply,
-      send: (content) => interaction.followUp({ content, ...ephemeral, ...noMentions })
+      send
+    };
+
+    await sendResultLines(rows.map((row) =>
+      `**${row.place}. ${row.team}** (Tier ${row.tier}) — matchs ${formatSigned(row.matchPts)} · élimination ${formatSigned(row.elimPts)} · bonus top ${formatSigned(row.bonus)} · tier ${formatSigned(row.tierPts)} = **${formatSigned(row.total)} pts** · ${row.setsW}-${row.setsL} sets`
+    ), send);
+
+    // Aperçu : rien n'est écrit tant que le bouton n'est pas cliqué
+    const status = await runApplyResults({ ...applyArgs, confirm: false, reply });
+    if (status !== 'preview') return;
+
+    const buttons = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`vt:ok:${interaction.id}`).setLabel('Appliquer').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`vt:no:${interaction.id}`).setLabel('Annuler').setStyle(ButtonStyle.Secondary)
+    );
+    const prompt = await interaction.followUp({ content: `Appliquer « ${chosen.cupName} » ?`, components: [buttons], ...ephemeral });
+    const click = await prompt.awaitMessageComponent({ time: VALIDATE_TIMEOUT_MS }).catch(() => null);
+    if (!click) return;
+    if (click.customId.startsWith('vt:no:')) {
+      await click.update({ content: 'Annulé, rien n\'a été modifié.', components: [] });
+      return;
+    }
+    await click.update({ content: '⏳ Application en cours…', components: [] });
+    await runApplyResults({
+      ...applyArgs,
+      confirm: true,
+      reply: (content) => click.editReply({ content, components: [], ...noMentions })
     });
   } catch (err) {
     errorLog('/validatetournament failed:', err);
-    await reply(`❌ Erreur : ${err?.message || err}. Rien n'a été marqué comme appliqué.`);
+    await interaction.followUp({ content: `❌ Erreur : ${err?.message || err}. Rien n'a été marqué comme appliqué.`, ...ephemeral, ...noMentions });
   }
 }
 
