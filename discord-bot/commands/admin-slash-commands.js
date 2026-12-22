@@ -423,31 +423,11 @@ function buildAdminSlashCommands({ localizeText, optionType, adminPermission }) 
     {
       name: 'validatetournament',
       description: localizeText({
-        fr: 'Applique un tournoi : points, achievements, winstreaks et W/L (aperçu sans confirm)',
-        en: 'Applies a tournament: points, achievements, winstreaks and W/L (preview without confirm)'
+        fr: 'Valide un tournoi actif : points, achievements, winstreaks et W/L',
+        en: 'Validates an active tournament: points, achievements, winstreaks and W/L'
       }),
       dm_permission: false,
-      default_member_permissions: adminPermission,
-      options: [
-        {
-          name: 'tournoi',
-          description: localizeText({ fr: 'Nom du tournoi', en: 'Tournament name' }),
-          type: optionType.String,
-          required: true
-        },
-        {
-          name: 'json',
-          description: localizeText({ fr: 'JSON des 15 matchs ({"matches": [...]})', en: 'JSON of the 15 matches ({"matches": [...]})' }),
-          type: optionType.String,
-          required: true
-        },
-        {
-          name: 'confirm',
-          description: localizeText({ fr: 'Appliquer réellement (sinon aperçu)', en: 'Actually apply (otherwise preview)' }),
-          type: optionType.Boolean,
-          required: false
-        }
-      ]
+      default_member_permissions: adminPermission
     }
   ];
 
