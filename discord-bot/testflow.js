@@ -12,7 +12,7 @@ const {
   PermissionsBitField
 } = require('discord.js');
 const { buildMapsPayload } = require('./maps');
-const { announcementImage } = require('./prescup');
+const { announcementImage, scheduleFields, nextStartFor } = require('./prescup');
 const tournament = require('./tournament');
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
@@ -59,9 +59,12 @@ async function runBracket(channel) {
   const guild = channel.guild;
   if (!(await tournament.testExists(guild.id))) await tournament.createTestTournament(guild, channel);
   const png = await tournament.testBracketPng(guild.id);
+  const start = await nextStartFor(guild.id);
   const embed = new EmbedBuilder()
     .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(0x2b5cff)
+    .setDescription(`The tournament starts <t:${Math.floor(start.getTime() / 1000)}:t> (<t:${Math.floor(start.getTime() / 1000)}:R>).`)
+    .addFields(scheduleFields(new Date()))
     .setImage('attachment://bracket.png');
   await channel.send({
     embeds: [embed],
