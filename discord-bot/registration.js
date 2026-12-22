@@ -760,6 +760,8 @@ module.exports = {
   conflictWith,
   sendTemporary,
   staffOf,
+  promoteFromWaitlist,
+  listEntries,
   handleRegistrationBulkDelete,
   TEAM_CAP
 };
