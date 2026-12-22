@@ -13,7 +13,7 @@ const {
   PermissionsBitField
 } = require('discord.js');
 const { renderBracketPng } = require('./bracket/bracket');
-const { buildMapsMessage } = require('./maps');
+const { buildMapsPayload } = require('./maps');
 const { findTournamentPingRole } = require('./roles');
 const tournament = require('./tournament');
 const { announcementImage } = require('./prescup');
@@ -81,7 +81,10 @@ async function bracketTeams(guild) {
 async function runBracketStep(channel) {
   const guild = channel.guild;
   const role = await findTournamentPingRole(guild);
-  const png = await renderBracketPng(await bracketTeams(guild), 'PRISSCUP');
+  const teams = await bracketTeams(guild);
+  // Le round 1 de démo reprend exactement ces appariements.
+  tournament.setDemoDraw(guild.id, teams);
+  const png = await renderBracketPng(teams, 'PRISSCUP');
   await channel.send({
     content: `${role ? `<@&${role.id}>` : ''} **Tournament bracket**`.trim(),
     files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
@@ -92,12 +95,10 @@ async function runBracketStep(channel) {
 async function runMapsStep(channel) {
   const role = await findTournamentPingRole(channel.guild);
   const image = await announcementImage(channel.guild.id);
-  const embeds = image.imageRef
-    ? [new EmbedBuilder().setTitle('🗺️ Maps').setColor(0x5865f2).setImage(image.imageRef)]
-    : [];
+  const payload = buildMapsPayload(role?.id, image.imageRef);
   const msg = await channel.send({
-    content: buildMapsMessage(role?.id),
-    embeds,
+    content: payload.content || null,
+    embeds: payload.embeds,
     files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
@@ -131,7 +132,7 @@ async function handleButton(interaction) {
   if (step === 'dodge' || step === 'score') {
     try {
       const real = await tournament.hasTournament(interaction.guildId);
-      const override = real ? null : tournament.demoMatches();
+      const override = real ? null : tournament.demoMatches(interaction.guildId);
       if (step === 'dodge') await tournament.showDodgeMenu(interaction, override);
       else await tournament.showScoreMenu(interaction, override);
     } catch (err) {
