@@ -9,6 +9,8 @@
 const {
   ActionRowBuilder,
   ApplicationCommandOptionType,
+  ButtonBuilder,
+  ButtonStyle,
   AttachmentBuilder,
   ChannelType,
   EmbedBuilder,
@@ -439,7 +441,19 @@ async function sendMatchLaunch(channel, guild, match, members, test = false) {
       { name: 'Report at', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
       ...roundMapsField(match.round)
     );
-  await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  // Boutons admin : qui a gagné. Le message est épinglé pour le retrouver facilement.
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`tm:win:${match.id}:a`)
+      .setLabel(`${match.a_name} wins`.slice(0, 80))
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`tm:win:${match.id}:b`)
+      .setLabel(`${match.b_name} wins`.slice(0, 80))
+      .setStyle(ButtonStyle.Primary)
+  );
+  const msg = await channel.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
+  await msg.pin().catch((err) => state.warn('Matchup non épinglé:', err?.message || err));
 }
 
 async function markPinged(match) {
@@ -454,7 +468,8 @@ async function startTournament(guild, st, channelOverride = null, { force = fals
   const round1 = (await getMatches(st.guild_id)).filter((m) => m.round === 1 && m.a_key && m.b_key && (force || !m.pinged));
   if (round1.length === 0) return 0;
   const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
-  const channel = channelOverride ?? (await tournamentChannel(guild, st));
+  // Matchups dans le Tournament Chat ; sans chat, dans le salon où le test a été lancé.
+  const channel = st.chat_channel_id ? await state.client.channels.fetch(st.chat_channel_id) : (channelOverride ?? (await tournamentChannel(guild, st)));
   for (const match of round1) {
     await sendMatchLaunch(channel, guild, match, members, isTestState(st));
     await markPinged(match);
@@ -606,6 +621,36 @@ async function handleScoreSets(interaction) {
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
   await recordResult(interaction.guild, st, match, winnerSide, { score });
   await interaction.editReply({ content: `✅ Résultat enregistré : ${match[`${winnerSide}_name`]} ${score}.`, components: [] });
+}
+
+// Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
+async function handleMatchButton(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Réservé aux admins.', ...ephemeral });
+  const [, action, matchId, side, score] = interaction.customId.split(':');
+  const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
+  if (error) throw error;
+  if (match.status === 'done') return interaction.reply({ content: 'Ce match est déjà terminé.', ...ephemeral });
+  const winnerName = match[`${side}_name`];
+
+  if (action === 'win') {
+    const scores = match.round === 4 ? ['3-0', '3-1', '3-2'] : ['2-0', '2-1'];
+    const row = new ActionRowBuilder().addComponents(
+      scores.map((sc) => new ButtonBuilder()
+        .setCustomId(`tm:score:${matchId}:${side}:${sc}`)
+        .setLabel(sc)
+        .setStyle(ButtonStyle.Primary))
+    );
+    return interaction.reply({ content: `**${winnerName}** wins — choisis le score :`, components: [row], ...ephemeral });
+  }
+
+  if (action === 'score') {
+    await interaction.deferUpdate();
+    const st = await getState(match.guild_id);
+    if (!st) return interaction.editReply({ content: '❌ Pas de tournoi en cours.', components: [] });
+    await recordResult(interaction.guild, st, match, side, { score });
+    return interaction.editReply({ content: `✅ ${winnerName} ${score}`, components: [] });
+  }
 }
 
 async function handleDodgeSelect(interaction) {
@@ -762,6 +807,11 @@ function attach({ client, supabase, log, warn, errorLog }) {
     else if (id.startsWith('tournament:score:sets:')) handler = handleScoreSets;
     if (!handler) return;
     handler(interaction).catch((err) => state.errorLog('tournament menu:', err?.message || err));
+  });
+
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isButton() || !interaction.customId.startsWith('tm:')) return;
+    handleMatchButton(interaction).catch((err) => state.errorLog('match button:', err?.message || err));
   });
 
   const timer = setInterval(() => { tick().catch((err) => state.errorLog('Tournament tick:', err?.message || err)); }, TICK_MS);
