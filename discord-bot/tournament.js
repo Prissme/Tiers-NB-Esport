@@ -64,6 +64,15 @@ async function testExists(guildId) {
   return Boolean(await getState(testScope(guildId)));
 }
 
+// Supprime le tournoi de test uniquement (lignes « test:<id> »). Le vrai tournoi n'est jamais touché.
+async function resetTestTournament(guildId) {
+  const scope = testScope(guildId);
+  const { error: mErr } = await state.sb.from('tournament_matches').delete().eq('guild_id', scope);
+  if (mErr) throw mErr;
+  const { error: sErr } = await state.sb.from('tournament_state').delete().eq('guild_id', scope);
+  if (sErr) throw sErr;
+}
+
 // Crée un tournoi de test : équipes validées réelles d'abord, puis « Team filler » jusqu'à 16.
 async function createTestTournament(guild, channel) {
   const scope = testScope(guild.id);
@@ -427,7 +436,7 @@ async function sendMatchLaunch(channel, guild, match, members, test = false) {
     .setColor(0xfafafa)
     .setDescription(description)
     .addFields(
-      { name: 'Report until', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
+      { name: 'Report at', value: `<t:${reportBy}:t> (<t:${reportBy}:R>)`, inline: false },
       ...roundMapsField(match.round)
     );
   await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
@@ -791,6 +800,7 @@ module.exports = {
   showScoreMenu,
   testScope,
   testExists,
+  resetTestTournament,
   createTestTournament,
   testBracketPng,
   testStep,
