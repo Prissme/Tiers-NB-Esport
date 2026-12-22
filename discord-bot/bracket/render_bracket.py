@@ -33,7 +33,10 @@ def font(size):
             f = ImageFont.truetype(path, size)
         except OSError:
             continue
-        axes = f.get_variation_axes() if hasattr(f, "get_variation_axes") else []
+        try:
+            axes = f.get_variation_axes()
+        except OSError:
+            axes = []  # police statique (ex. Sekuya) : pas d'axes à régler
         if axes:
             values = []
             for axis in axes:
