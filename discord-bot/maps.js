@@ -4,7 +4,7 @@ const { EmbedBuilder } = require('discord.js');
 
 // Annonce des maps (S-2h). Le texte est envoyé tel quel, avec le ping du rôle tournament ping.
 const MAPS_LINES = [
-  '# PrissCup Maps <:LogoMap:1396507945772253286>',
+  '# PrissCup Maps <:LogoMap:1396507945772253286> <:info:1584843422102065162>',
   '## ROUND 1 (BO3)',
   '- Hard Rock Mine <:gem_grab_icon:1584742811234861137>',
   '- Beach Ball <:brawl_ball_icon:1584742814275866645>',
