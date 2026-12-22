@@ -5,7 +5,7 @@
 // avec deux horodatages : maps (+2 h après l'annonce) et check-in (+3 h après l'annonce).
 
 const { findTournamentPingRole } = require('./roles');
-const { buildMapsMessage } = require('./maps');
+const { buildMapsPayload } = require('./maps');
 const {
   ApplicationCommandOptionType,
   AttachmentBuilder,
@@ -148,12 +148,10 @@ async function postMaps(cfg) {
   const role = await findTournamentPingRole(guild);
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, maps sans ping.`);
   const image = await announcementImage(cfg.guild_id);
-  const embeds = image.imageRef
-    ? [new EmbedBuilder().setTitle('🗺️ Maps').setColor(0x5865f2).setImage(image.imageRef)]
-    : [];
+  const payload = buildMapsPayload(role?.id, image.imageRef);
   const msg = await channel.send({
-    content: buildMapsMessage(role?.id),
-    embeds,
+    content: payload.content || null,
+    embeds: payload.embeds,
     files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
