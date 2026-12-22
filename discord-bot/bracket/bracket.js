@@ -42,13 +42,21 @@ function renderBracketPng(teams, title = 'PRISSCUP') {
 function renderBracketFromMatches(matches, title = 'PRISSCUP') {
   const payload = {
     title,
-    matches: matches.map((m) => ({
-      round: m.round,
-      idx: m.idx,
-      a: m.a_name ?? null,
-      b: m.b_name ?? null,
-      winner: m.winner_key ? (m.winner_key === m.a_key ? 'a' : m.winner_key === m.b_key ? 'b' : null) : null
-    }))
+    matches: matches.map((m) => {
+      const winner = m.winner_key ? (m.winner_key === m.a_key ? 'a' : m.winner_key === m.b_key ? 'b' : null) : null;
+      // score = "W-L" du point de vue du vainqueur
+      const parts = m.score ? String(m.score).split('-').map(Number) : null;
+      const [w, l] = parts && parts.length === 2 && parts.every(Number.isFinite) ? parts : [null, null];
+      return {
+        round: m.round,
+        idx: m.idx,
+        a: m.a_name ?? null,
+        b: m.b_name ?? null,
+        winner,
+        sa: winner === 'a' ? w : winner === 'b' ? l : null,
+        sb: winner === 'b' ? w : winner === 'a' ? l : null
+      };
+    })
   };
   return runRenderer(payload);
 }
