@@ -80,27 +80,27 @@ async function bracketTeams(guild) {
 
 async function runBracketStep(channel) {
   const guild = channel.guild;
-  const role = await findTournamentPingRole(guild);
   const teams = await bracketTeams(guild);
   // Le round 1 de démo reprend exactement ces appariements.
   tournament.setDemoDraw(guild.id, teams);
   const png = await renderBracketPng(teams, 'PRISSCUP');
   await channel.send({
-    content: `${role ? `<@&${role.id}>` : ''} **Tournament bracket**`.trim(),
+    content: null, // démo : aucun ping
+    embeds: [new EmbedBuilder().setTitle('PrissCup bracket').setColor(0x2b5cff).setImage('attachment://bracket.png')],
     files: [new AttachmentBuilder(png, { name: 'bracket.png' })],
-    allowedMentions: { roles: role ? [role.id] : [] }
+    allowedMentions: { parse: [] }
   });
 }
 
 async function runMapsStep(channel) {
-  const role = await findTournamentPingRole(channel.guild);
   const image = await announcementImage(channel.guild.id);
-  const payload = buildMapsPayload(role?.id, image.imageRef);
+  // Démo : pas de rôle passé, donc pas de ping.
+  const payload = buildMapsPayload(null, image.imageRef);
   const msg = await channel.send({
     content: payload.content || null,
     embeds: payload.embeds,
     files: image.files,
-    allowedMentions: { roles: role ? [role.id] : [] }
+    allowedMentions: { parse: [] }
   });
   await msg.react('✅');
 }
