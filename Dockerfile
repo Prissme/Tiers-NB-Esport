@@ -61,9 +61,14 @@ FROM node:20-alpine AS runner
 
 WORKDIR /app
 
+# Python + Pillow : utilisés par discord-bot/bracket/render_bracket.py (rendu des brackets)
+RUN apk add --no-cache python3 py3-pillow \
+ && python3 -c "import PIL; print('Pillow', PIL.__version__)"
+
 # Environnement
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
+ENV PYTHON_BIN=python3
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
