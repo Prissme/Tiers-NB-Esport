@@ -54,4 +54,7 @@ function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
   return { content: roleId ? `||<@&${roleId}>||` : '', embeds: [embed] };
 }
 
-module.exports = { buildMapsPayload, MAPS_LINES, roundMapsField };
+// Premier round du bracket selon le nombre d'équipes (la finale est toujours le round 4).
+const FIRST_ROUND = { 32: 0, 16: 1, 8: 2, 4: 3 };
+
+module.exports = { buildMapsPayload, MAPS_LINES, roundMapsField, FIRST_ROUND };
