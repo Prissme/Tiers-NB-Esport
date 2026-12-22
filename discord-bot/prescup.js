@@ -105,7 +105,7 @@ async function announce(cfg, start) {
   const checkinAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS + CHECKIN_AFTER_ANNOUNCE_MS);
 
   const embed = new EmbedBuilder()
-    .setTitle('<:map_maker_icon:1584852221642805359> PRISSCUP BRACKET')
+    .setTitle('PRISSCUP BRACKET <:info:1584843422102065162>')
     .setColor(0xffc440)
     .setDescription(`The tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
     .addFields(
