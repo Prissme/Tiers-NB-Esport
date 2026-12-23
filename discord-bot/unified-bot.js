@@ -2294,6 +2294,72 @@ async function buildTournamentData(guildId, tournamentEntry) {
   return { matches, registrations, teams: await attachTeamTiers(teams) };
 }
 
+// Points d'un tournoi terminé, prêts pour runApplyResults (null si déjà appliqué ou introuvable).
+async function preparePoints(guild, cupName) {
+  const { list } = await loadActiveTournaments(guild.id);
+  const chosen = list.find((t) => t.cupName === cupName);
+  if (!chosen) return null;
+  if (!chosen.matches.length || chosen.done < chosen.matches.length) {
+    throw new Error(`Tournoi incomplet : ${chosen.done}/${chosen.matches.length} matchs.`);
+  }
+  const { matches, registrations, teams } = await buildTournamentData(guild.id, chosen);
+  const tierValues = new Map(teams.map((team) => [team.label, team.tierValue]));
+  const rows = tournamentPoints.computeTournament({ matches, tierValues });
+  return { channel: null, guild, cupName, raw: null, rows, registrations, ignoreMessageId: null };
+}
+
+// Après la finale : aperçu des points en MP avec le bouton « Appliquer ».
+async function sendPointsPreview(guild, st, admin) {
+  const cupName = tournamentCupName(st.start_at);
+  const send = (content) => admin.send({ content, allowedMentions: { parse: [] } });
+  try {
+    const args = await preparePoints(guild, cupName);
+    if (!args) return;
+    const status = await runApplyResults({ ...args, confirm: false, reply: send, send });
+    if (status !== 'preview') return;
+    const button = new ButtonBuilder()
+      .setCustomId(`vp:apply:${guild.id}:${Math.floor(new Date(st.start_at).getTime() / 1000)}`)
+      .setLabel('Appliquer les points')
+      .setStyle(ButtonStyle.Success);
+    await admin.send({
+      content: `Appliquer « ${cupName} » ? Si une petite finale se joue, enregistre-la avant de cliquer.`,
+      components: [new ActionRowBuilder().addComponents(button)]
+    });
+  } catch (err) {
+    await send(`❌ Aperçu des points impossible : ${err?.message || err}. Utilise /validatetournament.`);
+  }
+}
+
+const applyingCups = new Set(); // évite un double clic pendant l'écriture
+
+async function handleApplyPointsButton(interaction) {
+  const [, , guildId, start] = interaction.customId.split(':');
+  const cupName = tournamentCupName(new Date(Number(start) * 1000));
+  const key = `${guildId}:${cupName}`;
+  await interaction.deferReply();
+  if (applyingCups.has(key)) return interaction.editReply('⏳ Application déjà en cours.');
+  applyingCups.add(key);
+  try {
+    const guild = await interaction.client.guilds.fetch(guildId);
+    // Le bouton vit dans un MP : on revérifie les droits sur le serveur.
+    const member = await guild.members.fetch(interaction.user.id);
+    if (!member.permissions.has('ManageGuild')) return await interaction.editReply('❌ Réservé aux admins.');
+    const args = await preparePoints(guild, cupName);
+    if (!args) return await interaction.editReply(`« ${cupName} » est déjà appliqué ou introuvable.`);
+    await runApplyResults({
+      ...args,
+      confirm: true,
+      reply: (content) => interaction.editReply({ content, allowedMentions: { parse: [] } }),
+      send: (content) => interaction.followUp({ content, allowedMentions: { parse: [] } })
+    });
+  } catch (err) {
+    await interaction.editReply(`❌ Erreur : ${err?.message || err}`);
+    throw err;
+  } finally {
+    applyingCups.delete(key);
+  }
+}
+
 async function handleValidateTournamentSlash(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   if (!interaction.memberPermissions?.has('ManageGuild')) {
@@ -11615,7 +11681,11 @@ async function startUnifiedBot() {
   registration.attach({ client, supabase, log, warn, errorLog });
   prescup.attach({ client, supabase, log, warn, errorLog });
   testflow.attach({ client, supabase, log, warn, errorLog });
-  tournament.attach({ client, supabase, log, warn, errorLog });
+  tournament.attach({ client, supabase, log, warn, errorLog, onFinal: sendPointsPreview });
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isButton() || !interaction.customId.startsWith('vp:apply:')) return;
+    handleApplyPointsButton(interaction).catch((err) => errorLog('Bouton Appliquer:', err));
+  });
   roles.attachStartup(client, { log, warn });
 
   try {
