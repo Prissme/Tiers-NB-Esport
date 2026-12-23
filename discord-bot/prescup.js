@@ -270,10 +270,15 @@ async function handleSetupSlash(interaction) {
 
     const start = nextBrusselsStart(hour, new Date());
     const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
+    // Relecture du numéro réellement enregistré, pour repérer une erreur avant le tournoi.
+    const saved = await state.sb.from('prescup_config').select('edition').eq('guild_id', interaction.guildId).maybeSingle();
+    if (saved.error) throw saved.error;
+
     await interaction.editReply({
       content:
         `✅ Tournoi réglé sur ${String(hour).padStart(2, '0')}:00 (heure belge) dans ce salon.\n` +
         `Prochain tournoi : <t:${unix(start)}:F>\n` +
+        `Numéro de l'édition : #${saved.data?.edition || 1}\n` +
         `Bracket auto (si les équipes sont au complet) : <t:${unix(announceAt)}:F>`
     });
   } catch (err) {
