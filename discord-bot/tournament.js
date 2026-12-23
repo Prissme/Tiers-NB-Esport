@@ -562,7 +562,8 @@ async function testRound1Demo(channel) {
 async function placeInSlot(guild, st, round, idx, side, team) {
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('guild_id', st.guild_id).eq('round', round).eq('idx', idx).single();
   if (error) throw error;
-  await state.sb.from('tournament_matches').update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id);
+  const { error: slotError } = await state.sb.from('tournament_matches').update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id);
+  if (slotError) throw slotError;
   const updated = { ...match, [`${side}_key`]: team.key, [`${side}_name`]: team.name };
   if (updated.a_key && updated.b_key && !updated.pinged) await pingMatch(guild, st, updated);
 }
@@ -717,7 +718,9 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   const W = winner.name.toUpperCase();
   const L = loser.name.toUpperCase();
   const round = roundName(match.round, sizeOf(await getMatches(st.guild_id))).toUpperCase();
-  await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
+  // Si la base refuse le résultat, on s'arrête : rien n'avance sans trace enregistrée.
+  const { error: saveError } = await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
+  if (saveError) throw new Error(`Résultat non enregistré : ${saveError.message}`);
 
   const players = await playersFor(guild, winner.key);
   const roster = players.length ? `\n\n**Players**\n${players.map((p) => `• ${withFlag(p)}`).join('\n')}` : '';
@@ -1081,6 +1084,14 @@ async function testStep(step, channel) {
   throw new Error('Étape inconnue.');
 }
 
+// Affiche l'erreur à l'admin (message visible par lui seul).
+function reportFailure(interaction, label, err) {
+  state.errorLog(label, err?.message || err);
+  const payload = { content: `❌ ${err?.message || err}`, flags: MessageFlags.Ephemeral };
+  const send = interaction.deferred || interaction.replied ? interaction.followUp(payload) : interaction.reply(payload);
+  send.catch(() => {});
+}
+
 function attach({ client, supabase, log, warn, errorLog }) {
   state.client = client;
   state.sb = supabase;
@@ -1102,12 +1113,12 @@ function attach({ client, supabase, log, warn, errorLog }) {
     else if (id.startsWith('tournament:score:winner:')) handler = handleScoreWinner;
     else if (id.startsWith('tournament:score:sets:')) handler = handleScoreSets;
     if (!handler) return;
-    handler(interaction).catch((err) => state.errorLog('tournament menu:', err?.message || err));
+    handler(interaction).catch((err) => reportFailure(interaction, 'tournament menu:', err));
   });
 
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isButton() || !interaction.customId.startsWith('tm:')) return;
-    handleMatchButton(interaction).catch((err) => state.errorLog('match button:', err?.message || err));
+    handleMatchButton(interaction).catch((err) => reportFailure(interaction, 'match button:', err));
   });
 
   const timer = setInterval(() => { tick().catch((err) => state.errorLog('Tournament tick:', err?.message || err)); }, TICK_MS);
