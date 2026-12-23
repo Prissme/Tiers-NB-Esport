@@ -128,8 +128,9 @@ function computePlacements(matches) {
     eliminatedIn.set(loser, match.round);
   }
 
-  if (teams.size !== TEAM_COUNT) {
-    throw new Error(`${TEAM_COUNT} équipes attendues dans le bracket (${teams.size} trouvées).`);
+  // Moins de 16 équipes possible : une absente sans remplaçant laisse une place vide.
+  if (teams.size < 2 || teams.size > TEAM_COUNT) {
+    throw new Error(`Entre 2 et ${TEAM_COUNT} équipes attendues dans le bracket (${teams.size} trouvées).`);
   }
 
   const champions = [...teams].filter((team) => !eliminatedIn.has(team));
