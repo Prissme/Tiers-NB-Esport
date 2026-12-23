@@ -2203,7 +2203,6 @@ async function handleCheckTeamsSlash(interaction) {
 
 // ─── /validatetournament : choix parmi les tournois actifs (aucun JSON à fournir) ──
 const VALIDATE_TIMEOUT_MS = 5 * 60 * 1000;
-const VALIDATE_TOTAL_MATCHES = 16;
 
 // Nom unique du tournoi, dérivé de sa date de début (heure belge).
 const tournamentCupName = (startAt) =>
@@ -2241,8 +2240,10 @@ async function loadActiveTournaments(guildId) {
       .order('round')
       .order('idx');
     if (matchError) throw matchError;
-    const done = (matches || []).filter((m) => m.status === 'done' && m.winner_key).length;
-    list.push({ id: st.guild_id, cupName, matches: matches || [], done });
+    // Petite finale non jouée : on l'ignore (les deux demi-finalistes perdants sont 3es).
+    const played = (matches || []).filter((m) => m.round !== 5 || (m.status === 'done' && m.winner_key));
+    const done = played.filter((m) => m.status === 'done' && m.winner_key).length;
+    list.push({ id: st.guild_id, cupName, matches: played, done });
   }
   return { list, alreadyApplied };
 }
@@ -2319,7 +2320,7 @@ async function handleValidateTournamentSlash(interaction) {
       .addOptions(active.slice(0, 25).map((t) => ({
         label: t.cupName,
         value: t.id,
-        description: `${t.done}/${VALIDATE_TOTAL_MATCHES} matchs terminés`
+        description: `${t.done}/${t.matches.length} matchs terminés`
       })));
     const message = await interaction.editReply({
       content: 'Quel tournoi veux-tu valider ?',
@@ -2334,8 +2335,8 @@ async function handleValidateTournamentSlash(interaction) {
     await selection.update({ content: '⏳ Calcul des points…', components: [] });
 
     const chosen = active.find((t) => t.id === selection.values[0]);
-    if (chosen.done < VALIDATE_TOTAL_MATCHES) {
-      await reply(`❌ « ${chosen.cupName} » n'est pas terminé : ${chosen.done}/${VALIDATE_TOTAL_MATCHES} matchs enregistrés (petite finale comprise). Utilise \`/report score\`.`);
+    if (!chosen.matches.length || chosen.done < chosen.matches.length) {
+      await reply(`❌ « ${chosen.cupName} » n'est pas terminé : ${chosen.done}/${chosen.matches.length} matchs enregistrés. Utilise \`/report score\`.`);
       return;
     }
 
