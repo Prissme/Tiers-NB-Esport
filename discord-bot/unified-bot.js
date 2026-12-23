@@ -2209,12 +2209,19 @@ const VALIDATE_TOTAL_MATCHES = 16;
 const tournamentCupName = (startAt) =>
   `PrissCup ${new Date(startAt).toLocaleDateString('fr-BE', { timeZone: 'Europe/Brussels', day: '2-digit', month: '2-digit', year: 'numeric' })}`;
 
-// Tournois du serveur pas encore appliqués (le tournoi de test « test:<id> » est exclu).
+// Tournois du serveur pas encore appliqués : le tournoi en cours et les tournois archivés
+// (le tournoi de test « test:<id> » est exclu).
 async function loadActiveTournaments(guildId) {
-  const { data: states, error } = await supabase.from('tournament_state').select('*').eq('guild_id', guildId);
-  if (error) throw error;
+  const current = await supabase.from('tournament_state').select('*').eq('guild_id', guildId);
+  if (current.error) throw current.error;
+  const archived = await supabase.from('tournament_state').select('*').like('guild_id', `arch:${guildId}:%`);
+  if (archived.error) throw archived.error;
+  const states = [...(current.data || []), ...(archived.data || [])]
+    .sort((a, b) => new Date(b.start_at) - new Date(a.start_at));
+
   const list = [];
-  for (const st of states || []) {
+  const alreadyApplied = [];
+  for (const st of states) {
     const cupName = tournamentCupName(st.start_at);
     const { data: applied, error: appliedError } = await supabase
       .from('lfn_applied_cups')
@@ -2222,7 +2229,10 @@ async function loadActiveTournaments(guildId) {
       .eq('cup_name', cupName)
       .maybeSingle();
     if (appliedError) throw appliedError;
-    if (applied) continue;
+    if (applied) {
+      alreadyApplied.push(cupName);
+      continue;
+    }
 
     const { data: matches, error: matchError } = await supabase
       .from('tournament_matches')
@@ -2234,7 +2244,7 @@ async function loadActiveTournaments(guildId) {
     const done = (matches || []).filter((m) => m.status === 'done' && m.winner_key).length;
     list.push({ id: st.guild_id, cupName, matches: matches || [], done });
   }
-  return list;
+  return { list, alreadyApplied };
 }
 
 // Reconstruit les matchs et les équipes à partir de la base, au format attendu par le calcul des points.
@@ -2295,9 +2305,11 @@ async function handleValidateTournamentSlash(interaction) {
   const reply = (content) => interaction.editReply({ content, components: [], ...noMentions });
 
   try {
-    const active = await loadActiveTournaments(interaction.guildId);
+    const { list: active, alreadyApplied } = await loadActiveTournaments(interaction.guildId);
     if (active.length === 0) {
-      await reply('Aucun tournoi actif à valider sur ce serveur.');
+      await reply(alreadyApplied.length
+        ? `Rien à valider : déjà appliqué pour ${alreadyApplied.slice(0, 5).join(', ')}.`
+        : 'Aucun tournoi trouvé sur ce serveur.');
       return;
     }
 
