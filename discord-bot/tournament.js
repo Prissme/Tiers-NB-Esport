@@ -24,7 +24,7 @@ const {
 } = require('discord.js');
 const { renderBracketPng, renderBracketFromMatches } = require('./bracket/bracket');
 const { roundMapsField, FIRST_ROUND } = require('./maps');
-const { findTournamentPingRole, onTeamWithdrawn } = require('./roles');
+const { findTournamentPingRole, onTeamWithdrawn, onTeamValidated } = require('./roles');
 const { nextBrusselsStart, announce, bracketSize } = require('./prescup');
 const registration = require('./registration');
 const { announcementImage } = require('./prescup');
@@ -202,6 +202,20 @@ async function tournamentChannel(guild, st) {
   return state.client.channels.fetch(id);
 }
 
+// Un tournoi terminé est mis de côté (« arch:<serveur>:<début> ») avant le tirage suivant,
+// pour que /validatetournament puisse encore le retrouver.
+const ARCHIVE_PREFIX = 'arch:';
+
+async function archiveTournament(guildId, st) {
+  const scope = `${ARCHIVE_PREFIX}${guildId}:${unix(st.start_at)}`;
+  const { error: sErr } = await state.sb.from('tournament_state').upsert({
+    guild_id: scope, channel_id: st.channel_id, start_at: st.start_at, status: 'done'
+  }, { onConflict: 'guild_id' });
+  if (sErr) throw sErr;
+  const { error: mErr } = await state.sb.from('tournament_matches').update({ guild_id: scope }).eq('guild_id', guildId);
+  if (mErr) throw mErr;
+}
+
 // ─── Tirage : /start bracket ────────────────────────────────────────────────
 
 async function drawBracket(guild) {
@@ -238,6 +252,7 @@ async function drawBracket(guild) {
   if (bErr) throw bErr;
 
   // Matchs : premier round rempli, les suivants vides (remplis au fil des résultats).
+  if (current?.status === 'done') await archiveTournament(guild.id, current);
   await state.sb.from('tournament_matches').delete().eq('guild_id', guild.id);
   const { error: mErr } = await state.sb.from('tournament_matches').insert(buildMatchRows(guild.id, teams));
   if (mErr) throw mErr;
@@ -321,27 +336,34 @@ async function openCheckin(guild, st) {
   await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id, checkin_opened_at: openedAt.toISOString() });
 }
 
+// Tous les membres qui ont réagi au message de check-in, quel que soit l'emoji utilisé.
+// En cas d'erreur Discord, l'exception remonte : la fermeture est annulée puis retentée.
 async function checkedInUserIds(channel, messageId) {
-  const msg = await channel.messages.fetch(messageId);
-  const reaction = msg.reactions.cache.get(CHECKIN_EMOJI_ID);
+  const msg = await channel.messages.fetch({ message: messageId, force: true });
   const ids = new Set();
-  let after;
-  while (reaction) {
-    const page = await reaction.users.fetch({ limit: 100, after });
-    for (const user of page.values()) if (!user.bot) ids.add(user.id);
-    if (page.size < 100) break;
-    after = [...page.keys()].pop();
+  for (const reaction of msg.reactions.cache.values()) {
+    let after;
+    for (;;) {
+      const page = await reaction.users.fetch({ limit: 100, after });
+      for (const user of page.values()) if (!user.bot) ids.add(user.id);
+      if (page.size < 100) break;
+      after = [...page.keys()].pop();
+    }
   }
   return ids;
 }
 
+// Titulaires, remplaçants, coach et manager : un seul suffit pour valider le check-in.
+const teamMemberIds = (entry) => [...(entry.player_ids || []), ...(entry.sub_ids || []), entry.coach_id, entry.manager_id].filter(Boolean);
+
 // Ferme le check-in : retire les équipes sans joueur présent et les remplace par la waitlist.
 async function closeCheckin(guild, st) {
   const channel = await state.client.channels.fetch(st.channel_id);
-  const reactors = await checkedInUserIds(channel, st.checkin_message_id).catch(() => new Set());
+  const reactors = await checkedInUserIds(channel, st.checkin_message_id);
   const regChannel = await registrationChannelId(guild.id);
   const regChannelObj = regChannel ? await state.client.channels.fetch(regChannel) : null;
   const report = [];
+  const restoreButtons = [];
 
   // Tournoi de test : jamais de retrait ni de remplacement sur de vraies équipes.
   const isTest = st.guild_id.startsWith(TEST_PREFIX);
@@ -352,7 +374,7 @@ async function closeCheckin(guild, st) {
       if (!key) continue;
       const { data: entry } = await state.sb.from('registration_entries').select('*').eq('channel_id', regChannel).eq('team_key', key).eq('status', 'validated').maybeSingle();
       if (!entry) continue;
-      if (entry.player_ids.some((id) => reactors.has(id))) continue;
+      if (teamMemberIds(entry).some((id) => reactors.has(id))) continue;
 
       // Absent : rôle d'équipe supprimé, entrée marquée invalide, puis remplacement par la waitlist.
       const oldName = match[`${side}_name`];
@@ -364,6 +386,10 @@ async function closeCheckin(guild, st) {
         ? { [`${side}_key`]: replacement.team_key, [`${side}_name`]: replacement.team_name }
         : { [`${side}_key`]: null, [`${side}_name`]: null };
       await state.sb.from('tournament_matches').update(patch).eq('id', match.id);
+      restoreButtons.push(new ButtonBuilder()
+        .setCustomId(`tm:restore:${match.id}:${side}:${entry.message_id}`)
+        .setLabel(`Restore ${oldName}`.slice(0, 80))
+        .setStyle(ButtonStyle.Secondary));
       report.push(replacement ? `**${oldName}** removed (no check-in) → replaced by **${replacement.team_name}**` : `**${oldName}** removed (no check-in), **no replacement** in the waitlist`);
     }
   }
@@ -371,7 +397,13 @@ async function closeCheckin(guild, st) {
   // Salon Tournament Chat (même catégorie que le salon d'inscription)
   await createChatChannel(guild, st, regChannelObj);
   await setState(st.guild_id, { status: 'closed' });
+  // Boutons admin pour rétablir une équipe retirée à tort (5 par ligne, 5 lignes maximum).
+  const components = [];
+  for (let i = 0; i < Math.min(restoreButtons.length, 25); i += 5) {
+    components.push(new ActionRowBuilder().addComponents(restoreButtons.slice(i, i + 5)));
+  }
   await channel.send({
+    components,
     embeds: [new EmbedBuilder().setTitle('🔒 Check-in closed').setColor(0x95a5a6).setDescription(report.length ? report.join('\n') : 'Every team checked in.')],
     allowedMentions: { parse: [] }
   });
@@ -632,31 +664,53 @@ async function resultsMessage(guild, st, winner, loser) {
   };
 }
 
-// Message simple (sans embed) avec l'image en dessous, puis les réactions.
-async function announceResults(guild, st, winner, loser, channelOverride = null) {
-  const channel = channelOverride ?? (await state.client.channels.fetch(st.channel_id));
+// Vrai tournoi : rien n'est publié, l'annonce part en message privé à l'admin qui a saisi la finale
+// (texte brut à copier + image). En test (channelOverride) : publication dans le salon du test.
+async function announceResults(guild, st, winner, loser, { channelOverride = null, interaction = null } = {}) {
   const { edition, content, reactions } = await resultsMessage(guild, st, winner, loser);
   const allowedMentions = { parse: [] }; // aucune notification
   const image = await announcementImage(guild.id);
   const files = image.files.length ? image.files : image.imageRef ? [{ attachment: image.imageRef, name: 'prisscup.png' }] : [];
-  const msg = await channel.send({ content, files, allowedMentions }).catch((err) => {
+  const withImage = async (send, payload) => send({ ...payload, files }).catch((err) => {
     if (!files.length) throw err;
     state.warn('Résultats : image impossible à envoyer:', err?.message || err);
-    return channel.send({ content, allowedMentions });
+    return send(payload);
   });
+
+  if (channelOverride) {
+    const msg = await withImage((p) => channelOverride.send(p), { content, allowedMentions });
+    for (const emoji of reactions) {
+      await msg.react(emoji).catch((err) => state.warn('Résultats : réaction impossible:', err?.message || err));
+    }
+  } else {
+    const intro = `📋 Annonce Daily PrissCup #${edition} : rien n'a été publié. Vérifie le numéro, puis copie le texte ci-dessous.`;
+    const block = `\`\`\`\n${content}\n\`\`\``;
+    const fits = block.length <= 2000;
+    const textFile = { attachment: Buffer.from(content, 'utf-8'), name: 'annonce.txt' };
+    const deliver = async (send) => {
+      await send({ content: intro, allowedMentions });
+      await send(fits ? { content: block, allowedMentions } : { files: [textFile], allowedMentions });
+      if (files.length) await withImage(send, { content: '🖼️ Image', allowedMentions });
+    };
+    try {
+      await deliver((p) => interaction.user.send(p));
+    } catch (err) {
+      // MP fermés : réponse visible uniquement par l'admin.
+      state.warn('Résultats : MP impossible:', err?.message || err);
+      await deliver((p) => interaction.followUp({ ...p, flags: MessageFlags.Ephemeral }));
+    }
+  }
+
   // L'édition suivante : uniquement pour un vrai tournoi.
   if (!isTestState(st)) {
     const { error } = await state.sb.from('prescup_config').update({ edition: edition + 1 }).eq('guild_id', guild.id);
     if (error) state.warn('Résultats : numéro d\'édition non sauvegardé:', error.message);
   }
-  for (const emoji of reactions) {
-    await msg.react(emoji).catch((err) => state.warn('Résultats : réaction impossible:', err?.message || err));
-  }
 }
 
 // Vainqueur -> round suivant. Perdant des demies -> petite finale.
 // Enregistre un résultat (score 2-0 / 2-1, ou forfait) et renvoie le bracket à jour, résultat inclus.
-async function recordResult(guild, st, match, winnerSide, { score = null, forfeit = false } = {}) {
+async function recordResult(guild, st, match, winnerSide, { score = null, forfeit = false, interaction = null } = {}) {
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
   const winner = { key: match[`${winnerSide}_key`], name: match[`${winnerSide}_name`] };
   const loser = { key: match[`${loserSide}_key`], name: match[`${loserSide}_name`] };
@@ -675,7 +729,10 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
       description: `${score ? `Final: ${score}` : 'Final result'}${roster}`,
       color: 0xf1c40f
     });
-    await announceResults(guild, st, winner, loser).catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
+    // Un tournoi de test joué à la main publie son annonce dans son propre salon.
+    const channelOverride = isTestState(st) ? await state.client.channels.fetch(st.channel_id) : null;
+    await announceResults(guild, st, winner, loser, { channelOverride, interaction })
+      .catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
     return;
   }
 
@@ -797,8 +854,45 @@ async function handleScoreSets(interaction) {
   if (match.status === 'done') return interaction.editReply({ content: 'Ce match est déjà terminé.', components: [] });
 
   const loserSide = winnerSide === 'a' ? 'b' : 'a';
-  await recordResult(interaction.guild, st, match, winnerSide, { score });
+  await recordResult(interaction.guild, st, match, winnerSide, { score, interaction });
   await interaction.editReply({ content: `✅ Résultat enregistré : ${match[`${winnerSide}_name`]} ${score}.`, components: [] });
+}
+
+// Rétablit une équipe retirée au check-in. Le remplaçant éventuel retourne en waitlist.
+async function restoreTeam(interaction, match, side, entryId) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const done = (content) => interaction.editReply({ content });
+  const st = await getState(match.guild_id);
+  if (!st || st.status === 'done') return done('❌ Ce tournoi est terminé.');
+
+  const { data: entry, error } = await state.sb.from('registration_entries').select('*').eq('message_id', entryId).maybeSingle();
+  if (error) throw error;
+  if (!entry || entry.status !== 'invalid' || entry.reason !== 'no check-in') return done('Cette équipe est déjà rétablie ou son inscription a changé.');
+
+  const guild = interaction.guild;
+  const occupant = match[`${side}_key`];
+  if (occupant) {
+    const { data: other, error: oError } = await state.sb.from('registration_entries').select('*')
+      .eq('channel_id', entry.channel_id).eq('team_key', occupant).eq('status', 'validated').maybeSingle();
+    if (oError) throw oError;
+    if (other) {
+      const { error: wError } = await state.sb.from('registration_entries').update({ status: 'waitlist', reason: null }).eq('message_id', other.message_id);
+      if (wError) throw wError;
+      await onTeamWithdrawn(guild, state.sb, other).catch((err) => state.warn('Restore: rôle non supprimé:', err?.message || err));
+    }
+  }
+
+  const { error: vError } = await state.sb.from('registration_entries').update({ status: 'validated', reason: null }).eq('message_id', entryId);
+  if (vError) throw vError;
+  await onTeamValidated(guild, state.sb, entry).catch((err) => state.warn('Restore: rôle non recréé:', err?.message || err));
+
+  const updated = { ...match, [`${side}_key`]: entry.team_key, [`${side}_name`]: entry.team_name };
+  const { error: mError } = await state.sb.from('tournament_matches')
+    .update({ [`${side}_key`]: entry.team_key, [`${side}_name`]: entry.team_name }).eq('id', match.id);
+  if (mError) throw mError;
+  // Tournoi déjà lancé : on (re)lance le match avec les bons noms.
+  if (st.status === 'live' && updated.a_key && updated.b_key) await pingMatch(guild, st, updated);
+  return done(`✅ **${entry.team_name}** est de retour dans le bracket.`);
 }
 
 // Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
@@ -809,6 +903,7 @@ async function handleMatchButton(interaction) {
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
   if (match.status === 'done') return interaction.reply({ content: 'Ce match est déjà terminé.', ...ephemeral });
+  if (action === 'restore') return restoreTeam(interaction, match, side, score);
   const winnerName = match[`${side}_name`];
 
   if (action === 'win') {
@@ -826,7 +921,7 @@ async function handleMatchButton(interaction) {
     await interaction.deferUpdate();
     const st = await getState(match.guild_id);
     if (!st) return interaction.editReply({ content: '❌ Pas de tournoi en cours.', components: [] });
-    await recordResult(interaction.guild, st, match, side, { score });
+    await recordResult(interaction.guild, st, match, side, { score, interaction });
     return interaction.editReply({ content: `✅ ${winnerName} ${score}`, components: [] });
   }
 }
@@ -842,7 +937,7 @@ async function handleDodgeSelect(interaction) {
 
   await interaction.deferUpdate();
   const winnerSide = side === 'a' ? 'b' : 'a';
-  await recordResult(interaction.guild, st, match, winnerSide, { forfeit: true });
+  await recordResult(interaction.guild, st, match, winnerSide, { forfeit: true, interaction });
   await interaction.editReply({ content: '✅ Résultat enregistré.', components: [] });
 }
 
@@ -971,7 +1066,7 @@ async function testResults(guild, st, channel) {
     teams.sort((x, y) => Number(x.key.startsWith('filler-')) - Number(y.key.startsWith('filler-')));
     [winner, loser] = teams;
   }
-  await announceResults(guild, st, winner, loser, channel);
+  await announceResults(guild, st, winner, loser, { channelOverride: channel });
 }
 
 async function testStep(step, channel) {
