@@ -497,7 +497,9 @@ async function sendMatchLaunch(channel, guild, match, members, test = false, siz
     '# VS',
     '',
     `**${match.b_name}**`,
-    ...(bLines.length ? bLines : ['—'])
+    ...(bLines.length ? bLines : ['—']),
+    '',
+    '-# After the match, one team clicks the winner below and the other team confirms.'
   ].join('\n');
   const embed = new EmbedBuilder()
     .setColor(0xfafafa)
@@ -667,7 +669,7 @@ async function resultsMessage(guild, st, winner, loser) {
 
 // Vrai tournoi : rien n'est publié, l'annonce part en message privé à l'admin qui a saisi la finale
 // (texte brut à copier + image). En test (channelOverride) : publication dans le salon du test.
-async function announceResults(guild, st, winner, loser, { channelOverride = null, interaction = null } = {}) {
+async function announceResults(guild, st, winner, loser, { channelOverride = null, admin = null, interaction = null } = {}) {
   const { edition, content, reactions } = await resultsMessage(guild, st, winner, loser);
   const allowedMentions = { parse: [] }; // aucune notification
   const image = await announcementImage(guild.id);
@@ -694,10 +696,11 @@ async function announceResults(guild, st, winner, loser, { channelOverride = nul
       if (files.length) await withImage(send, { content: '🖼️ Image', allowedMentions });
     };
     try {
-      await deliver((p) => interaction.user.send(p));
+      await deliver((p) => admin.send(p));
     } catch (err) {
       // MP fermés : réponse visible uniquement par l'admin.
       state.warn('Résultats : MP impossible:', err?.message || err);
+      if (!interaction) throw err;
       await deliver((p) => interaction.followUp({ ...p, flags: MessageFlags.Ephemeral }));
     }
   }
@@ -719,8 +722,9 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   const L = loser.name.toUpperCase();
   const round = roundName(match.round, sizeOf(await getMatches(st.guild_id))).toUpperCase();
   // Si la base refuse le résultat, on s'arrête : rien n'avance sans trace enregistrée.
-  const { error: saveError } = await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id);
+  const { data: saved, error: saveError } = await state.sb.from('tournament_matches').update({ winner_key: winner.key, status: 'done', score }).eq('id', match.id).neq('status', 'done').select();
   if (saveError) throw new Error(`Résultat non enregistré : ${saveError.message}`);
+  if (!saved?.length) return;
 
   const players = await playersFor(guild, winner.key);
   const roster = players.length ? `\n\n**Players**\n${players.map((p) => `• ${withFlag(p)}`).join('\n')}` : '';
@@ -734,8 +738,14 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
     });
     // Un tournoi de test joué à la main publie son annonce dans son propre salon.
     const channelOverride = isTestState(st) ? await state.client.channels.fetch(st.channel_id) : null;
-    await announceResults(guild, st, winner, loser, { channelOverride, interaction })
+    // Destinataire : l'admin qui a saisi la finale, sinon (finale confirmée par une équipe) l'admin configuré.
+    const byAdmin = Boolean(interaction && isAdmin(interaction));
+    const admin = byAdmin ? interaction.user : await adminUser(guild);
+    await announceResults(guild, st, winner, loser, { channelOverride, admin, interaction: byAdmin ? interaction : null })
       .catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
+    if (!channelOverride && admin) {
+      await state.onFinal?.(guild, st, admin).catch((err) => state.errorLog('Aperçu des points:', err?.message || err));
+    }
     return;
   }
 
@@ -901,31 +911,75 @@ async function restoreTeam(interaction, match, side, entryId) {
 // Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
 async function handleMatchButton(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
-  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Réservé aux admins.', ...ephemeral });
-  const [, action, matchId, side, score] = interaction.customId.split(':');
+  const [, action, matchId, side, score, reporterSide] = interaction.customId.split(':');
+  const admin = isAdmin(interaction);
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
-  if (match.status === 'done') return interaction.reply({ content: 'Ce match est déjà terminé.', ...ephemeral });
-  if (action === 'restore') return restoreTeam(interaction, match, side, score);
+  if (match.status === 'done') return interaction.reply({ content: 'This match is already over.', ...ephemeral });
+  if (action === 'restore') {
+    if (!admin) return interaction.reply({ content: '❌ Admins only.', ...ephemeral });
+    return restoreTeam(interaction, match, side, score);
+  }
+
+  // Côté (« a » / « b ») de la personne qui clique, d'après les membres validés des deux équipes.
+  const members = await membersFor(interaction.guild, [match.a_key, match.b_key].filter(Boolean));
+  const mySide = ['a', 'b'].find((s) => (members.get(match[`${s}_key`]) || []).includes(interaction.user.id));
+  if (!admin && !mySide) return interaction.reply({ content: '❌ Only the two teams of this match can report it.', ...ephemeral });
+
   const winnerName = match[`${side}_name`];
+  const scores = match.round === 4 ? ['3-0', '3-1', '3-2'] : ['2-0', '2-1'];
 
   if (action === 'win') {
-    const scores = match.round === 4 ? ['3-0', '3-1', '3-2'] : ['2-0', '2-1'];
     const row = new ActionRowBuilder().addComponents(
       scores.map((sc) => new ButtonBuilder()
         .setCustomId(`tm:score:${matchId}:${side}:${sc}`)
         .setLabel(sc)
         .setStyle(ButtonStyle.Primary))
     );
-    return interaction.reply({ content: `**${winnerName}** wins — choisis le score :`, components: [row], ...ephemeral });
+    return interaction.reply({ content: `**${winnerName}** wins — pick the score:`, components: [row], ...ephemeral });
   }
+  if (!scores.includes(score)) return interaction.reply({ content: '❌ Invalid score.', ...ephemeral });
+
+  const record = async () => {
+    const st = await getState(match.guild_id);
+    if (!st) throw new Error('No tournament in progress.');
+    await recordResult(interaction.guild, st, match, side, { score, interaction });
+  };
 
   if (action === 'score') {
     await interaction.deferUpdate();
-    const st = await getState(match.guild_id);
-    if (!st) return interaction.editReply({ content: '❌ Pas de tournoi en cours.', components: [] });
-    await recordResult(interaction.guild, st, match, side, { score, interaction });
-    return interaction.editReply({ content: `✅ ${winnerName} ${score}`, components: [] });
+    // Un admin enregistre directement ; une équipe doit être confirmée par l'adversaire.
+    if (admin) {
+      await record();
+      return interaction.editReply({ content: `✅ ${winnerName} ${score}`, components: [] });
+    }
+    const otherSide = mySide === 'a' ? 'b' : 'a';
+    const opponents = members.get(match[`${otherSide}_key`]) || [];
+    const button = (act, label, style) => new ButtonBuilder()
+      .setCustomId(`tm:${act}:${matchId}:${side}:${score}:${mySide}`).setLabel(label).setStyle(style);
+    await interaction.channel.send({
+      content: `${opponents.map((id) => `<@${id}>`).join(' ')}\n**${match[`${mySide}_name`]}** reports: **${winnerName}** wins **${score}**. Please confirm.`,
+      components: [new ActionRowBuilder().addComponents(
+        button('ok', 'Confirm', ButtonStyle.Success),
+        button('no', 'Dispute', ButtonStyle.Danger)
+      )],
+      allowedMentions: { users: opponents }
+    });
+    return interaction.editReply({ content: '⏳ Sent. Waiting for the other team to confirm.', components: [] });
+  }
+
+  // Confirmation ou contestation : réservée à l'équipe adverse (ou à un admin).
+  if (!admin && mySide === reporterSide) return interaction.reply({ content: '❌ The other team has to answer.', ...ephemeral });
+  await interaction.deferUpdate();
+  if (action === 'ok') {
+    await record();
+    return interaction.editReply({ content: `✅ Confirmed: **${winnerName}** wins ${score}.`, components: [], allowedMentions: { parse: [] } });
+  }
+  if (action === 'no') {
+    await interaction.editReply({ content: `⚠️ Disputed: **${match.a_name}** vs **${match.b_name}**. An admin will decide.`, components: [], allowedMentions: { parse: [] } });
+    const owner = await adminUser(interaction.guild);
+    await owner?.send(`⚠️ Score contesté : **${match.a_name}** vs **${match.b_name}**. Tranche avec les boutons du match.\n${interaction.message.url}`)
+      .catch((err) => state.warn('Contestation : MP impossible:', err?.message || err));
   }
 }
 
@@ -1084,6 +1138,12 @@ async function testStep(step, channel) {
   throw new Error('Étape inconnue.');
 }
 
+// Admin prévenu en MP : variable TOURNAMENT_ADMIN_ID, sinon le propriétaire du serveur.
+async function adminUser(guild) {
+  const id = process.env.TOURNAMENT_ADMIN_ID || guild.ownerId;
+  return id ? state.client.users.fetch(id).catch(() => null) : null;
+}
+
 // Affiche l'erreur à l'admin (message visible par lui seul).
 function reportFailure(interaction, label, err) {
   state.errorLog(label, err?.message || err);
@@ -1092,7 +1152,8 @@ function reportFailure(interaction, label, err) {
   send.catch(() => {});
 }
 
-function attach({ client, supabase, log, warn, errorLog }) {
+function attach({ client, supabase, log, warn, errorLog, onFinal }) {
+  state.onFinal = onFinal;
   state.client = client;
   state.sb = supabase;
   state.log = log || state.log;
