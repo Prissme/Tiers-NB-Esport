@@ -2250,7 +2250,7 @@ async function loadActiveTournaments(guildId) {
 // Reconstruit les matchs et les équipes à partir de la base, au format attendu par le calcul des points.
 async function buildTournamentData(guildId, tournamentEntry) {
   const teamNames = new Map(); // team_key -> nom
-  const matches = tournamentEntry.matches.map((m) => {
+  const matches = tournamentEntry.matches.filter((m) => m.a_key && m.b_key).map((m) => {
     teamNames.set(m.a_key, m.a_name);
     teamNames.set(m.b_key, m.b_name);
     const aWon = m.winner_key === m.a_key;
