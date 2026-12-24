@@ -59,6 +59,7 @@ const registration = require('./registration');
 const prescup = require('./prescup');
 const testflow = require('./testflow');
 const tournament = require('./tournament');
+const sandbox = require('./sandbox');
 const roles = require('./roles');
 const { sendWelcomeDM } = require('./welcome');
 const {
@@ -1697,6 +1698,9 @@ async function sendResultLines(lines, send) {
 }
 
 async function runApplyResults({ channel, guild, cupName, raw, rows, confirm, ignoreMessageId, reply, send, registrations: knownRegistrations = null }) {
+  if (confirm && sandbox.isSandbox(guild?.id)) {
+    return reply('🧪 Serveur de test : aucun point n\'est écrit.');
+  }
   if (!cupName) {
     return reply('Usage : `!applyresults <nom du tournoi> [confirm]` avec le JSON (ou `/applyresults`).');
   }
@@ -11189,6 +11193,12 @@ async function onReady(readyClient) {
     ...tournament.slashCommands,
   ];
   log('[onReady] Enregistrement de ' + allCommands.length + ' slash commands...');
+  if (sandbox.isSandbox(process.env.TEST_GUILD_ID)) {
+    const body = [...registration.slashCommands, ...prescup.slashCommands, ...testflow.slashCommands, ...tournament.slashCommands]
+      .map((cmd) => (typeof cmd?.toJSON === 'function' ? cmd.toJSON() : cmd));
+    client.rest.put(`/applications/${client.application.id}/guilds/${process.env.TEST_GUILD_ID}/commands`, { body })
+      .catch((err) => warn('Commandes du serveur de test:', err?.message || err));
+  }
   const REGISTER_COMMANDS_TIMEOUT_MS = 60_000;
   const registerCommandsStartedAt = Date.now();
   let registerCommandsSettled = false;
@@ -11682,6 +11692,7 @@ async function startUnifiedBot() {
   prescup.attach({ client, supabase, log, warn, errorLog });
   testflow.attach({ client, supabase, log, warn, errorLog });
   tournament.attach({ client, supabase, log, warn, errorLog, onFinal: sendPointsPreview });
+  sandbox.attach({ client, supabase, errorLog });
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isButton() || !interaction.customId.startsWith('vp:apply:')) return;
     handleApplyPointsButton(interaction).catch((err) => errorLog('Bouton Appliquer:', err));

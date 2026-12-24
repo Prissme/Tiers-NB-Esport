@@ -341,6 +341,7 @@ const slashCommands = [
 ];
 
 module.exports = {
+  postMaps,
   slashCommands,
   attach,
   handleSetupSlash,

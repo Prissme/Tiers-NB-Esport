@@ -67,6 +67,7 @@ const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog:
 const unix = (d) => Math.floor(new Date(d).getTime() / 1000);
 
 // Tournoi de test : même logique que le vrai, avec un identifiant de serveur dédié (« test:<id> »).
+const sandbox = require('./sandbox');
 const TEST_PREFIX = 'test:';
 const testScope = (guildId) => `${TEST_PREFIX}${guildId}`;
 const isTestState = (st) => String(st.guild_id).startsWith(TEST_PREFIX);
@@ -375,6 +376,8 @@ async function closeCheckin(guild, st) {
       const { data: entry } = await state.sb.from('registration_entries').select('*').eq('channel_id', regChannel).eq('team_key', key).eq('status', 'validated').maybeSingle();
       if (!entry) continue;
       if (teamMemberIds(entry).some((id) => reactors.has(id))) continue;
+      // Serveur de test : les robots sont présents, sauf un (pour tester le remplacement).
+      if (sandbox.isSandbox(guild.id) && sandbox.isBot(key) && key !== sandbox.ABSENT) continue;
 
       // Absent : rôle d'équipe supprimé, entrée marquée invalide, puis remplacement par la waitlist.
       const oldName = match[`${side}_name`];
@@ -458,6 +461,11 @@ async function pingMatch(guild, st, match) {
 // Membres validés par équipe (titulaires, remplaçants, coach, manager).
 async function membersFor(guild, teamKeys) {
   const members = new Map();
+  // Répétition : les équipes « sim-… » n'existent qu'en mémoire.
+  if (teamKeys.some((k) => String(k).startsWith('sim-'))) {
+    for (const k of teamKeys) members.set(k, state.sim?.members.get(k) || []);
+    return members;
+  }
   if (teamKeys.length === 0) return members;
   const { data: channels, error: chError } = await state.sb.from('registration_channels').select('channel_id').eq('guild_id', guild.id);
   if (chError) throw chError;
@@ -737,14 +745,15 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
       color: 0xf1c40f
     });
     // Un tournoi de test joué à la main publie son annonce dans son propre salon.
-    const channelOverride = isTestState(st) ? await state.client.channels.fetch(st.channel_id) : null;
+    const sim = state.sim?.scope === st.guild_id ? state.sim : null; // répétition : mêmes MP qu'en réel
+    const channelOverride = isTestState(st) && !sim ? await state.client.channels.fetch(st.channel_id) : null;
     // Destinataire : l'admin qui a saisi la finale, sinon (finale confirmée par une équipe) l'admin configuré.
     const byAdmin = Boolean(interaction && isAdmin(interaction));
-    const admin = byAdmin ? interaction.user : await adminUser(guild);
+    const admin = sim ? sim.tester : byAdmin ? interaction.user : await adminUser(guild);
     await announceResults(guild, st, winner, loser, { channelOverride, admin, interaction: byAdmin ? interaction : null })
       .catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
     if (!channelOverride && admin) {
-      await state.onFinal?.(guild, st, admin).catch((err) => state.errorLog('Aperçu des points:', err?.message || err));
+      await (sim ? sim.onFinal : state.onFinal)?.(guild, st, admin).catch((err) => state.errorLog('Aperçu des points:', err?.message || err));
     }
     return;
   }
@@ -909,10 +918,24 @@ async function restoreTeam(interaction, match, side, entryId) {
 }
 
 // Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
+// Message « à confirmer » envoyé à l'équipe adverse.
+function postReport(channel, match, side, score, reporterSide, opponents) {
+  const button = (act, label, style) => new ButtonBuilder()
+    .setCustomId(`tm:${act}:${match.id}:${side}:${score}:${reporterSide}`).setLabel(label).setStyle(style);
+  return channel.send({
+    content: `${opponents.map((id) => `<@${id}>`).join(' ')}\n**${match[`${reporterSide}_name`]}** reports: **${match[`${side}_name`]}** wins **${score}**. Please confirm.`,
+    components: [new ActionRowBuilder().addComponents(
+      button('ok', 'Confirm', ButtonStyle.Success),
+      button('no', 'Dispute', ButtonStyle.Danger)
+    )],
+    allowedMentions: { users: opponents }
+  });
+}
+
 async function handleMatchButton(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   const [, action, matchId, side, score, reporterSide] = interaction.customId.split(':');
-  const admin = isAdmin(interaction);
+  let admin = isAdmin(interaction);
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
   if (match.status === 'done') return interaction.reply({ content: 'This match is already over.', ...ephemeral });
@@ -924,6 +947,7 @@ async function handleMatchButton(interaction) {
   // Côté (« a » / « b ») de la personne qui clique, d'après les membres validés des deux équipes.
   const members = await membersFor(interaction.guild, [match.a_key, match.b_key].filter(Boolean));
   const mySide = ['a', 'b'].find((s) => (members.get(match[`${s}_key`]) || []).includes(interaction.user.id));
+  if (mySide && String(match[`${mySide}_key`]).startsWith('sim-')) admin = Boolean(state.sim?.adminMatches.has(matchId));
   if (!admin && !mySide) return interaction.reply({ content: '❌ Only the two teams of this match can report it.', ...ephemeral });
 
   const winnerName = match[`${side}_name`];
@@ -955,16 +979,8 @@ async function handleMatchButton(interaction) {
     }
     const otherSide = mySide === 'a' ? 'b' : 'a';
     const opponents = members.get(match[`${otherSide}_key`]) || [];
-    const button = (act, label, style) => new ButtonBuilder()
-      .setCustomId(`tm:${act}:${matchId}:${side}:${score}:${mySide}`).setLabel(label).setStyle(style);
-    await interaction.channel.send({
-      content: `${opponents.map((id) => `<@${id}>`).join(' ')}\n**${match[`${mySide}_name`]}** reports: **${winnerName}** wins **${score}**. Please confirm.`,
-      components: [new ActionRowBuilder().addComponents(
-        button('ok', 'Confirm', ButtonStyle.Success),
-        button('no', 'Dispute', ButtonStyle.Danger)
-      )],
-      allowedMentions: { users: opponents }
-    });
+    await postReport(interaction.channel, match, side, score, mySide, opponents);
+    await state.sim?.onReport(match, side, score);
     return interaction.editReply({ content: '⏳ Sent. Waiting for the other team to confirm.', components: [] });
   }
 
@@ -977,7 +993,8 @@ async function handleMatchButton(interaction) {
   }
   if (action === 'no') {
     await interaction.editReply({ content: `⚠️ Disputed: **${match.a_name}** vs **${match.b_name}**. An admin will decide.`, components: [], allowedMentions: { parse: [] } });
-    const owner = await adminUser(interaction.guild);
+    if (String(match.a_key).startsWith('sim-')) state.sim?.adminMatches.add(matchId);
+    const owner = String(match.a_key).startsWith('sim-') ? interaction.user : await adminUser(interaction.guild);
     await owner?.send(`⚠️ Score contesté : **${match.a_name}** vs **${match.b_name}**. Tranche avec les boutons du match.\n${interaction.message.url}`)
       .catch((err) => state.warn('Contestation : MP impossible:', err?.message || err));
   }
@@ -1209,7 +1226,25 @@ const slashCommands = [
   }
 ];
 
+// Outils de la répétition : toujours sur le tournoi de test, jamais sur le vrai.
+const live = {
+  closeCheckin,
+  setSim: (sim) => { state.sim = sim; },
+  async create(guildId, channelId, teams) {
+    const scope = testScope(guildId);
+    await resetTestTournament(guildId);
+    const { error: mErr } = await state.sb.from('tournament_matches').insert(buildMatchRows(scope, teams));
+    if (mErr) throw mErr;
+    const { error: sErr } = await state.sb.from('tournament_state').insert({ guild_id: scope, channel_id: channelId, start_at: new Date().toISOString(), status: 'live' });
+    if (sErr) throw sErr;
+    await setState(scope, { chat_channel_id: channelId });
+    return getState(scope);
+  },
+  getState, getMatches, setState, openCheckin, checkedInUserIds, startTournament, recordResult, postReport
+};
+
 module.exports = {
+  live,
   slashCommands,
   attach,
   handleStartSlash,

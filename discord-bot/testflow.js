@@ -14,12 +14,15 @@ const {
 const { buildMapsPayload } = require('./maps');
 const { announcementImage, scheduleFields, nextStartFor, bracketSize } = require('./prescup');
 const tournament = require('./tournament');
+const rehearsal = require('./rehearsal');
+const sandbox = require('./sandbox');
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
 
 const MAP_ICON = '<:map_maker_icon:1584852221642805359>';
 
 const STEPS = [
+  { id: 'live', label: 'Répétition live (solo)', detail: 'Faux tournoi complet dans un salon privé : tu es capitaine, des robots jouent les autres équipes' },
   { id: 'bracket', label: 'Bracket (tournoi de test)', detail: 'Crée le tournoi de test (équipes inscrites + filler) et affiche le bracket' },
   { id: 'maps', label: 'Maps (S-2h)', detail: 'Annonce des maps, texte seul (pas de ping réel)' },
   { id: 'checkin', label: 'Check-in (S-1h)', detail: 'Ouvre le check-in avec ping du rôle tournament ping' },
@@ -53,7 +56,7 @@ const isAdmin = (i) => i.memberPermissions?.has(PermissionsBitField.Flags.Manage
 async function handleTestflowSlash(interaction) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
-  await interaction.channel.send(buildPanel());
+  await interaction.channel.send(sandbox.isSandbox(interaction.guildId) ? sandbox.panel() : buildPanel());
   await interaction.reply({ content: '✅ Panel de test posté dans ce salon.', ...ephemeral });
 }
 
@@ -107,7 +110,13 @@ async function handleButton(interaction) {
 
   await interaction.deferReply(ephemeral);
   try {
+    if (step === 'live') {
+      const channel = await rehearsal.start(interaction.guild, interaction.user, interaction.channel.parentId);
+      await interaction.editReply({ content: `✅ Répétition lancée : ${channel}` });
+      return;
+    }
     if (step === 'reset') {
+      rehearsal.stop();
       await tournament.resetTestTournament(interaction.guildId);
       await interaction.editReply({ content: '✅ Tournoi de test supprimé. Relance « Bracket » pour en créer un nouveau.' });
       return;
