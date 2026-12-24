@@ -210,7 +210,7 @@ const ARCHIVE_PREFIX = 'arch:';
 async function archiveTournament(guildId, st) {
   const scope = `${ARCHIVE_PREFIX}${guildId}:${unix(st.start_at)}`;
   const { error: sErr } = await state.sb.from('tournament_state').upsert({
-    guild_id: scope, channel_id: st.channel_id, start_at: st.start_at, status: 'done'
+    guild_id: scope, channel_id: st.channel_id, start_at: st.start_at, status: 'done', cup_name: st.cup_name ?? null
   }, { onConflict: 'guild_id' });
   if (sErr) throw sErr;
   const { error: mErr } = await state.sb.from('tournament_matches').update({ guild_id: scope }).eq('guild_id', guildId);
@@ -218,6 +218,14 @@ async function archiveTournament(guildId, st) {
 }
 
 // ─── Tirage : /start bracket ────────────────────────────────────────────────
+
+const DEFAULT_CUP_NAME = 'Daily PrissCup';
+
+async function configuredCupName(guildId, edition) {
+  const { data, error } = await state.sb.from('registration_channels').select('cup_name').eq('guild_id', guildId).limit(1).maybeSingle();
+  if (error) throw error;
+  return data?.cup_name || `${DEFAULT_CUP_NAME} #${edition || 1}`;
+}
 
 async function drawBracket(guild) {
   const current = await getState(guild.id);
@@ -242,6 +250,14 @@ async function drawBracket(guild) {
     throw new Error(`${size} équipes validées nécessaires (${(entries || []).length} trouvées). Tu peux changer le max avec /registration.`);
   }
 
+  const cupName = await configuredCupName(guild.id, prescup.data.edition);
+  // Un nom déjà appliqué bloquerait les points : on le signale dès le tirage.
+  if (!sandbox.isSandbox(guild.id)) {
+    const applied = await state.sb.from('lfn_applied_cups').select('cup_name').eq('cup_name', cupName).maybeSingle();
+    if (applied.error) throw applied.error;
+    if (applied.data) throw new Error(`« ${cupName} » a déjà reçu ses points : change le nom avec /registration (nom).`);
+  }
+
   const teams = [...entries].sort(() => Math.random() - 0.5);
   const png = await renderBracketPng(teams.map((t) => t.team_name), 'PRISSCUP');
 
@@ -263,6 +279,7 @@ async function drawBracket(guild) {
     channel_id: prescup.data.channel_id, // le salon de /setup tournament
     start_at: start.toISOString(),
     status: 'draft',
+    cup_name: cupName,
     checkin_message_id: null,
     chat_channel_id: null
   }, { onConflict: 'guild_id' });
@@ -645,7 +662,12 @@ async function resultsMessage(guild, st, winner, loser) {
   const guildId = guild.id;
   const { data: cfg, error } = await state.sb.from('prescup_config').select('*').eq('guild_id', guildId).maybeSingle();
   if (error) throw error;
-  const edition = cfg?.edition || 1;
+  // Nom figé au tirage ; à défaut (ancien tournoi ou test), le nom réglé actuellement.
+  const fullName = st.cup_name || await configuredCupName(guildId, cfg?.edition);
+  // Nom terminé par « #N » : on peut annoncer le suivant. Sinon, pas de numéro inventé.
+  const numbered = fullName.match(/^(.*?)\s*#\s*(\d+)$/);
+  const nextEdition = numbered ? Number(numbered[2]) + 1 : null;
+  const nextName = numbered ? `${numbered[1]} #${nextEdition}` : null;
 
   const roles = [...(await guild.roles.fetch()).values()];
   const pings = RESULT_PING_ROLES.map((wanted) => {
@@ -661,14 +683,15 @@ async function resultsMessage(guild, st, winner, loser) {
   const lines = [];
   if (pings.length) lines.push(test ? pings.map((r) => `@${r.name}`).join(' ') : pings.map((r) => `<@&${r.id}>`).join(' '));
   lines.push(
-    `## Daily PrissCup #${edition} RESULTS ${RESULT_EMOJI}`,
+    `## ${fullName} RESULTS ${RESULT_EMOJI}`,
     `🏆 **${escapeMarkdown(winner.name)} | ${winners.map(withFlag).join(' ')}**`,
     `🥈 **${escapeMarkdown(loser.name)}** | ${seconds.map(withFlag).join(' ')}`
   );
-  if (regChannel) lines.push('', `**Registrations Opened for Daily PrissCup #${edition + 1}** <#${regChannel}>`);
+  if (regChannel) lines.push('', `**Registrations Opened${nextName ? ` for ${nextName}` : ''}** <#${regChannel}>`);
 
   return {
-    edition,
+    nextEdition,
+    fullName,
     content: lines.join('\n').slice(0, 2000),
     allowedMentions: { parse: [], roles: test ? [] : pings.map((r) => r.id) },
     reactions: [...new Set(['🇼', '🔥', '✅', ...[...winners, ...seconds].map((p) => p.flag).filter(Boolean)])].slice(0, 20)
@@ -678,7 +701,7 @@ async function resultsMessage(guild, st, winner, loser) {
 // Vrai tournoi : rien n'est publié, l'annonce part en message privé à l'admin qui a saisi la finale
 // (texte brut à copier + image). En test (channelOverride) : publication dans le salon du test.
 async function announceResults(guild, st, winner, loser, { channelOverride = null, admin = null, interaction = null } = {}) {
-  const { edition, content, reactions } = await resultsMessage(guild, st, winner, loser);
+  const { nextEdition, fullName, content, reactions } = await resultsMessage(guild, st, winner, loser);
   const allowedMentions = { parse: [] }; // aucune notification
   const image = await announcementImage(guild.id);
   const files = image.files.length ? image.files : image.imageRef ? [{ attachment: image.imageRef, name: 'prisscup.png' }] : [];
@@ -694,7 +717,7 @@ async function announceResults(guild, st, winner, loser, { channelOverride = nul
       await msg.react(emoji).catch((err) => state.warn('Résultats : réaction impossible:', err?.message || err));
     }
   } else {
-    const intro = `📋 Annonce Daily PrissCup #${edition} : rien n'a été publié. Vérifie le numéro, puis copie le texte ci-dessous.`;
+    const intro = `📋 Annonce ${fullName} : rien n'a été publié. Vérifie le nom, puis copie le texte ci-dessous.`;
     const block = `\`\`\`\n${content}\n\`\`\``;
     const fits = block.length <= 2000;
     const textFile = { attachment: Buffer.from(content, 'utf-8'), name: 'annonce.txt' };
@@ -714,8 +737,8 @@ async function announceResults(guild, st, winner, loser, { channelOverride = nul
   }
 
   // L'édition suivante : uniquement pour un vrai tournoi.
-  if (!isTestState(st)) {
-    const { error } = await state.sb.from('prescup_config').update({ edition: edition + 1 }).eq('guild_id', guild.id);
+  if (!isTestState(st) && nextEdition) {
+    const { error } = await state.sb.from('prescup_config').update({ edition: nextEdition }).eq('guild_id', guild.id);
     if (error) state.warn('Résultats : numéro d\'édition non sauvegardé:', error.message);
   }
 }
@@ -920,16 +943,26 @@ async function restoreTeam(interaction, match, side, entryId) {
 // Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
 // Message « à confirmer » envoyé à l'équipe adverse.
 function postReport(channel, match, side, score, reporterSide, opponents) {
+  const loserSide = side === 'a' ? 'b' : 'a';
+  const otherSide = reporterSide === 'a' ? 'b' : 'a';
   const button = (act, label, style) => new ButtonBuilder()
     .setCustomId(`tm:${act}:${match.id}:${side}:${score}:${reporterSide}`).setLabel(label).setStyle(style);
   return channel.send({
-    content: `${opponents.map((id) => `<@${id}>`).join(' ')}\n**${match[`${reporterSide}_name`]}** reports: **${match[`${side}_name`]}** wins **${score}**. Please confirm.`,
+    content: opponents.map((id) => `<@${id}>`).join(' '),
+    embeds: [resultEmbed('📝 Result to confirm', 0xf1c40f, match[`${side}_name`], score, match[`${loserSide}_name`],
+      `Reported by **${match[`${reporterSide}_name`]}**\nWaiting for **${match[`${otherSide}_name`]}**`)],
     components: [new ActionRowBuilder().addComponents(
       button('ok', 'Confirm', ButtonStyle.Success),
       button('no', 'Dispute', ButtonStyle.Danger)
     )],
     allowedMentions: { users: opponents }
   });
+}
+
+// Même mise en page pour « à confirmer », « confirmé » et « contesté ».
+function resultEmbed(title, color, winner, score, loser, footer) {
+  return new EmbedBuilder().setColor(color).setTitle(title)
+    .setDescription(`🏆 **${winner}**  \`${score.replace('-', ' – ')}\`  ${loser}\n\n${footer}`);
 }
 
 async function handleMatchButton(interaction) {
@@ -957,10 +990,10 @@ async function handleMatchButton(interaction) {
     const row = new ActionRowBuilder().addComponents(
       scores.map((sc) => new ButtonBuilder()
         .setCustomId(`tm:score:${matchId}:${side}:${sc}`)
-        .setLabel(sc)
+        .setLabel(sc.replace('-', ' – '))
         .setStyle(ButtonStyle.Primary))
     );
-    return interaction.reply({ content: `**${winnerName}** wins — pick the score:`, components: [row], ...ephemeral });
+    return interaction.reply({ content: `🏆 Winner: **${winnerName}**\nWhat was the score against **${match[`${side === 'a' ? 'b' : 'a'}_name`]}**?`, components: [row], ...ephemeral });
   }
   if (!scores.includes(score)) return interaction.reply({ content: '❌ Invalid score.', ...ephemeral });
 
@@ -989,10 +1022,12 @@ async function handleMatchButton(interaction) {
   await interaction.deferUpdate();
   if (action === 'ok') {
     await record();
-    return interaction.editReply({ content: `✅ Confirmed: **${winnerName}** wins ${score}.`, components: [], allowedMentions: { parse: [] } });
+    const loser = match[`${side === 'a' ? 'b' : 'a'}_name`];
+    return interaction.editReply({ content: '', embeds: [resultEmbed('✅ Result confirmed', 0x2ecc71, winnerName, score, loser, 'The bracket has been updated.')], components: [], allowedMentions: { parse: [] } });
   }
   if (action === 'no') {
-    await interaction.editReply({ content: `⚠️ Disputed: **${match.a_name}** vs **${match.b_name}**. An admin will decide.`, components: [], allowedMentions: { parse: [] } });
+    const loser = match[`${side === 'a' ? 'b' : 'a'}_name`];
+    await interaction.editReply({ content: '', embeds: [resultEmbed('⚠️ Result disputed', 0xe74c3c, winnerName, score, loser, 'An admin will decide.')], components: [], allowedMentions: { parse: [] } });
     if (String(match.a_key).startsWith('sim-')) state.sim?.adminMatches.add(matchId);
     const owner = String(match.a_key).startsWith('sim-') ? interaction.user : await adminUser(interaction.guild);
     await owner?.send(`⚠️ Score contesté : **${match.a_name}** vs **${match.b_name}**. Tranche avec les boutons du match.\n${interaction.message.url}`)
@@ -1177,6 +1212,7 @@ function attach({ client, supabase, log, warn, errorLog, onFinal }) {
   state.log = log || state.log;
   state.warn = warn || state.warn;
   state.errorLog = errorLog || state.errorLog;
+  require('./suivi').attach({ client, supabase, errorLog });
 
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isStringSelectMenu() || !interaction.customId.startsWith('tournament:')) return;
@@ -1207,6 +1243,12 @@ function attach({ client, supabase, log, warn, errorLog, onFinal }) {
 
 const slashCommands = [
   {
+    name: 'suivi',
+    description: 'Suit le bracket et corrige un gagnant ou un score',
+    dm_permission: false,
+    default_member_permissions: String(PermissionsBitField.Flags.ManageGuild)
+  },
+  {
     name: 'start',
     description: 'Lance le tournoi',
     dm_permission: false,
@@ -1229,6 +1271,7 @@ const slashCommands = [
 
 // Outils de la répétition : toujours sur le tournoi de test, jamais sur le vrai.
 const live = {
+  pingMatch, postBracket,
   closeCheckin,
   setSim: (sim) => { state.sim = sim; },
   async create(guildId, channelId, teams) {

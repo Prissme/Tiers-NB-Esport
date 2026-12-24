@@ -2225,7 +2225,7 @@ async function loadActiveTournaments(guildId) {
   const list = [];
   const alreadyApplied = [];
   for (const st of states) {
-    const cupName = tournamentCupName(st.start_at);
+    const cupName = st.cup_name || tournamentCupName(st.start_at);
     const { data: applied, error: appliedError } = await supabase
       .from('lfn_applied_cups')
       .select('cup_name')
@@ -2247,7 +2247,7 @@ async function loadActiveTournaments(guildId) {
     // Petite finale non jouée : on l'ignore (les deux demi-finalistes perdants sont 3es).
     const played = (matches || []).filter((m) => m.round !== 5 || (m.status === 'done' && m.winner_key));
     const done = played.filter((m) => m.status === 'done' && m.winner_key).length;
-    list.push({ id: st.guild_id, cupName, matches: played, done });
+    list.push({ id: st.guild_id, start: Math.floor(new Date(st.start_at).getTime() / 1000), cupName, matches: played, done });
   }
   return { list, alreadyApplied };
 }
@@ -2299,9 +2299,9 @@ async function buildTournamentData(guildId, tournamentEntry) {
 }
 
 // Points d'un tournoi terminé, prêts pour runApplyResults (null si déjà appliqué ou introuvable).
-async function preparePoints(guild, cupName) {
+async function preparePoints(guild, start) {
   const { list } = await loadActiveTournaments(guild.id);
-  const chosen = list.find((t) => t.cupName === cupName);
+  const chosen = list.find((t) => t.start === Number(start));
   if (!chosen) return null;
   if (!chosen.matches.length || chosen.done < chosen.matches.length) {
     throw new Error(`Tournoi incomplet : ${chosen.done}/${chosen.matches.length} matchs.`);
@@ -2309,15 +2309,15 @@ async function preparePoints(guild, cupName) {
   const { matches, registrations, teams } = await buildTournamentData(guild.id, chosen);
   const tierValues = new Map(teams.map((team) => [team.label, team.tierValue]));
   const rows = tournamentPoints.computeTournament({ matches, tierValues });
-  return { channel: null, guild, cupName, raw: null, rows, registrations, ignoreMessageId: null };
+  return { channel: null, guild, cupName: chosen.cupName, raw: null, rows, registrations, ignoreMessageId: null };
 }
 
 // Après la finale : aperçu des points en MP avec le bouton « Appliquer ».
 async function sendPointsPreview(guild, st, admin) {
-  const cupName = tournamentCupName(st.start_at);
+  const cupName = st.cup_name || tournamentCupName(st.start_at);
   const send = (content) => admin.send({ content, allowedMentions: { parse: [] } });
   try {
-    const args = await preparePoints(guild, cupName);
+    const args = await preparePoints(guild, Math.floor(new Date(st.start_at).getTime() / 1000));
     if (!args) return;
     const status = await runApplyResults({ ...args, confirm: false, reply: send, send });
     if (status !== 'preview') return;
@@ -2338,8 +2338,7 @@ const applyingCups = new Set(); // évite un double clic pendant l'écriture
 
 async function handleApplyPointsButton(interaction) {
   const [, , guildId, start] = interaction.customId.split(':');
-  const cupName = tournamentCupName(new Date(Number(start) * 1000));
-  const key = `${guildId}:${cupName}`;
+  const key = `${guildId}:${start}`;
   await interaction.deferReply();
   if (applyingCups.has(key)) return interaction.editReply('⏳ Application déjà en cours.');
   applyingCups.add(key);
@@ -2348,8 +2347,8 @@ async function handleApplyPointsButton(interaction) {
     // Le bouton vit dans un MP : on revérifie les droits sur le serveur.
     const member = await guild.members.fetch(interaction.user.id);
     if (!member.permissions.has('ManageGuild')) return await interaction.editReply('❌ Réservé aux admins.');
-    const args = await preparePoints(guild, cupName);
-    if (!args) return await interaction.editReply(`« ${cupName} » est déjà appliqué ou introuvable.`);
+    const args = await preparePoints(guild, start);
+    if (!args) return await interaction.editReply('Ce tournoi est déjà appliqué ou introuvable.');
     await runApplyResults({
       ...args,
       confirm: true,
@@ -2874,7 +2873,8 @@ async function handleAdminSlashCommand(interaction) {
       'setup',
       'testflow',
       'start',
-      'report'
+      'report',
+      'suivi'
     ].includes(command)
   ) {
     return false;
@@ -3065,6 +3065,11 @@ async function handleAdminSlashCommand(interaction) {
 
   if (command === 'start') {
     await tournament.handleStartSlash(interaction);
+    return true;
+  }
+
+  if (command === 'suivi') {
+    await require('./suivi').handleSlash(interaction);
     return true;
   }
 
