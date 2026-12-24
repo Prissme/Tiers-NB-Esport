@@ -23,17 +23,47 @@ function panel() {
     .setCustomId(`sandbox:${id}`).setLabel(label)
     .setStyle(id === 'reset' ? ButtonStyle.Danger : ButtonStyle.Primary));
   return {
-    content: '🧪 **Serveur de test**. Avant : `/setup tournament` (heure dans plus de 4 h) et `/registration` dans un salon. '
-      + 'Après « Remplir », inscris ton équipe par un vrai message.',
+    content: '🧪 **Serveur de test** : clique les boutons dans l\'ordre, rien ne part tout seul. '
+      + 'Après « Remplir », tu peux inscrire ton équipe par un vrai message dans ce salon (sinon elle est ajoutée au tirage).',
     components: [new ActionRowBuilder().addComponents(buttons.slice(0, 4)), new ActionRowBuilder().addComponents(buttons.slice(4))]
   };
 }
 
 const check = ({ data, error }) => { if (error) throw error; return data; };
 
+// « !test » : configure tout le serveur de test dans le salon courant et affiche les boutons.
+async function setup(message) {
+  if (!message.member?.permissions.has('ManageGuild')) return;
+  const guildId = message.guild.id;
+  const imageUrl = message.attachments?.first()?.url ?? '';
+  check(await state.sb.from('registration_channels').delete().eq('guild_id', guildId));
+  check(await state.sb.from('registration_channels').upsert(
+    { channel_id: message.channel.id, guild_id: guildId, image_url: imageUrl, created_by: message.author.id },
+    { onConflict: 'channel_id' }
+  ));
+  // require ici : registration.js n'a pas à charger ce module
+  require('./registration').activate(message.channel.id, imageUrl);
+  check(await state.sb.from('prescup_config').upsert(
+    { guild_id: guildId, channel_id: message.channel.id, start_hour: 20, setup_at: new Date().toISOString(), last_announced_start: null, last_maps_start: null },
+    { onConflict: 'guild_id' }
+  ));
+  await message.channel.send(panel());
+}
+
+// Ajoute l'équipe du testeur si aucune vraie équipe n'est inscrite.
+async function addMyTeam(guildId, userId) {
+  const channelId = await regChannelId(guildId);
+  const entries = check(await state.sb.from('registration_entries').select('*').eq('channel_id', channelId)) || [];
+  if (entries.some((e) => e.status === 'validated' && !isBot(e.team_key))) return;
+  check(await state.sb.from('registration_entries').insert({
+    message_id: '900000000000000000', channel_id: channelId, author_id: userId, team_name: 'Mon equipe', team_key: 'mon equipe',
+    player_ids: [userId, '100000000000000001', '100000000000000002'], sub_ids: [], status: 'validated', reason: null
+  }));
+}
+
 async function regChannelId(guildId) {
   const row = check(await state.sb.from('registration_channels').select('channel_id').eq('guild_id', guildId).limit(1).maybeSingle());
-  if (!row) throw new Error('Fais d\'abord /registration dans un salon de ce serveur.');
+  if (!row) throw new Error('Tape d\'abord !test dans un salon de ce serveur.');
   return row.channel_id;
 }
 
@@ -69,7 +99,7 @@ async function reset(guild) {
   return 'Tournoi de test effacé. Les salons et rôles créés restent : supprime-les à la main si tu veux.';
 }
 
-async function run(step, guild) {
+async function run(step, guild, userId) {
   // require ici : tournament.js charge déjà ce module
   const tournament = require('./tournament');
   const prescup = require('./prescup');
@@ -78,9 +108,10 @@ async function run(step, guild) {
   if (step === 'reset') return reset(guild);
 
   const cfg = check(await state.sb.from('prescup_config').select('*').eq('guild_id', guild.id).maybeSingle());
-  if (!cfg) throw new Error('Fais d\'abord /setup tournament.');
+  if (!cfg) throw new Error('Tape d\'abord !test.');
   if (step === 'maps') { await prescup.postMaps(cfg); return 'Maps envoyées.'; }
   if (step === 'bracket') {
+    await addMyTeam(guild.id, userId);
     const done = await tournament.autoDraw(cfg, prescup.nextBrusselsStart(cfg.start_hour, new Date()));
     return done ? 'Bracket tiré.' : 'Pas de tirage : il manque des équipes, ou il est déjà fait.';
   }
@@ -108,7 +139,7 @@ async function handleButton(interaction) {
   if (!isSandbox(interaction.guildId) || !interaction.memberPermissions?.has('ManageGuild')) return;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   try {
-    await interaction.editReply(`✅ ${await run(interaction.customId.slice('sandbox:'.length), interaction.guild)}`);
+    await interaction.editReply(`✅ ${await run(interaction.customId.slice('sandbox:'.length), interaction.guild, interaction.user.id)}`);
   } catch (err) {
     state.errorLog('Sandbox:', err);
     await interaction.editReply(`❌ ${err?.message || err}`);
@@ -124,4 +155,4 @@ function attach({ client, supabase, errorLog }) {
   });
 }
 
-module.exports = { isSandbox, isBot, ABSENT, panel, attach };
+module.exports = { isSandbox, isBot, ABSENT, panel, attach, setup };

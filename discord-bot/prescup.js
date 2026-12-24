@@ -22,6 +22,7 @@ const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
 const TICK_MS = 60 * 1000;
 const PING_ROLE_NAME = 'tournament ping';
 
+const sandbox = require('./sandbox');
 const state = {
   client: null,
   sb: null,
@@ -183,6 +184,7 @@ async function postMaps(cfg) {
 async function tick() {
   const now = new Date();
   for (const cfg of await listConfigs()) {
+    if (sandbox.isSandbox(cfg.guild_id)) continue; // serveur de test : boutons uniquement
     try {
       const start = nextBrusselsStart(cfg.start_hour, now);
       const sameStart = (value) => value && new Date(value).getTime() === start.getTime();

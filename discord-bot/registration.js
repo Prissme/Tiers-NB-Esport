@@ -750,7 +750,11 @@ const slashCommands = [
   }
 ];
 
+// Active un salon d'inscription sans passer par /registration (serveur de test).
+const activate = (channelId, imageUrl) => state.activeChannels.set(channelId, { image_url: imageUrl, counts_message_id: null });
+
 module.exports = {
+  activate,
   slashCommands,
   attach,
   handleRegistrationSlash,

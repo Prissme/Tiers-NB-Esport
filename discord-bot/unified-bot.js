@@ -11403,6 +11403,16 @@ async function handleMessage(message) {
     return;
   }
 
+  if (sandbox.isSandbox(message.guild?.id)) {
+    if (content.trim().toLowerCase() === '!test') {
+      await sandbox.setup(message).catch(async (err) => {
+        errorLog('!test failed:', err);
+        await message.reply(`❌ ${err?.message || err}`);
+      });
+    }
+    return;
+  }
+
   if (!message.guild || message.guild.id !== DISCORD_GUILD_ID) {
     if (content.startsWith('!')) {
       await message.channel.send('PTV ON TOP :) @everyone');

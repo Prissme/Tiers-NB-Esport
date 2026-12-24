@@ -1022,6 +1022,7 @@ async function tick() {
   if (error) throw error;
   const now = Date.now();
   for (const st of states || []) {
+    if (sandbox.isSandbox(st.guild_id)) continue; // serveur de test : boutons uniquement
     try {
       const test = isTestState(st);
       const guild = await state.client.guilds.fetch(st.guild_id.replace(TEST_PREFIX, ''));
