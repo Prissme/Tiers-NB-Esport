@@ -58,6 +58,7 @@ async function autoTest(message) {
   try {
     const results = message.mentions?.channels?.first()?.id ?? (await readCfg())?.results_channel_id;
     if (!results) throw new Error('indique le salon des résultats une première fois : `!test #résultats`.');
+    if (results === channel.id) throw new Error('tape `!test` dans un autre salon que celui des résultats.');
     check(await state.sb.from('registration_channels').delete().eq('guild_id', guildId));
     check(await state.sb.from('registration_channels').upsert(
       { channel_id: channel.id, guild_id: guildId, image_url: message.attachments?.first()?.url ?? '', created_by: message.author.id },
