@@ -11398,7 +11398,7 @@ async function handleMessage(message) {
   }
 
   if (sandbox.isSandbox(message.guild?.id)) {
-    if (content.trim().toLowerCase() === '!test') {
+    if (/^!test(\s+<#\d+>)?$/i.test(content.trim())) {
       await sandbox.setup(message).catch(async (err) => {
         errorLog('!test failed:', err);
         await message.reply(`❌ ${err?.message || err}`);
