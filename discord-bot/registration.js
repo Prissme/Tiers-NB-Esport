@@ -689,6 +689,7 @@ function attach({ client, supabase, log, warn, errorLog }) {
 
   client.on(Events.MessageCreate, (message) => {
     if (!message.guildId || message.author?.bot || !state.activeChannels.has(message.channelId)) return;
+    if (/^!test\b/i.test(message.content || '')) return;
     enqueue(message.channelId, () => handleRegistrationMessage(message));
   });
 
