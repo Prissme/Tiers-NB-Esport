@@ -19,7 +19,7 @@ THIN_FONT_CANDIDATES = [
 ]
 
 W, H = 1520, 960
-BOX_W, ROW_H = 330, 38
+BOX_W, ROW_H = 300, 38
 BOX_H = ROW_H * 2
 GAP = 26
 COL_X = [40, 420, 800, 1180]
@@ -64,26 +64,17 @@ def load_font(candidates, size, weight=None):
         return ImageFont.load_default()
 
 
-SCORE_W = 46    # largeur de la case du score
-NAME_MAX = 19   # taille de police normale d'un nom
-NAME_MIN = 6    # en dessous, illisible : on coupe avec « … »
-
-
-def fit(draw, text, max_w):
-    """Plus grande police (et texte) qui tient dans max_w."""
-    for size in range(NAME_MAX, NAME_MIN - 1, -1):
-        font = load_font(NAME_FONT_CANDIDATES, size)
-        if draw.textlength(text, font=font) <= max_w:
-            return text, font
+def fit(draw, text, font, max_w):
+    if draw.textlength(text, font=font) <= max_w:
+        return text
     while text and draw.textlength(text + "…", font=font) > max_w:
         text = text[:-1]
-    return text + "…", font
+    return text + "…"
 
 
-def draw_box(d, x, y, match, f_score, f_tbd):
+def draw_box(d, x, y, match, f_team, f_score, f_tbd):
     d.rounded_rectangle([x, y, x + BOX_W, y + BOX_H], radius=6, fill=PANEL, outline=OUTLINE, width=2)
     d.line([x, y + ROW_H, x + BOX_W, y + ROW_H], fill=OUTLINE, width=2)
-    d.line([x + BOX_W - SCORE_W, y, x + BOX_W - SCORE_W, y + BOX_H], fill=OUTLINE, width=2)
     winner = match.get("winner") if match else None
     for i, side in enumerate(["a", "b"]):
         ty = y + i * ROW_H
@@ -91,7 +82,7 @@ def draw_box(d, x, y, match, f_score, f_tbd):
         name = match.get(side) if match else None
         score = match.get("s" + side) if match else None
         if not name:
-            d.text((x + 14, cy), "TBD", font=f_tbd, fill=TBD, anchor="lm")
+            d.text((x + 14, cy), "BYE" if winner else "TBD", font=f_tbd, fill=TBD, anchor="lm")
             continue
         if winner == side:
             color = WIN
@@ -99,29 +90,34 @@ def draw_box(d, x, y, match, f_score, f_tbd):
             color = LOSE
         else:
             color = TEXT
-        label, font = fit(d, name, BOX_W - SCORE_W - 24)
-        d.text((x + 14, cy), label, font=font, fill=color, anchor="lm")
+        d.text((x + 14, cy), fit(d, name, f_team, BOX_W - 70), font=f_team, fill=color, anchor="lm")
         if score is not None:
-            d.text((x + BOX_W - SCORE_W / 2, cy), str(score), font=f_score, fill=color, anchor="mm")
+            d.text((x + BOX_W - 14, cy), str(score), font=f_score, fill=color, anchor="rm")
         if winner == side:
             d.rectangle([x, ty + 4, x + 4, ty + ROW_H - 4], fill=WIN)
 
 
 def render(matches, out_path):
     index = {(m["round"], m["idx"]): m for m in matches}
-    f_score = load_font(NAME_FONT_CANDIDATES, 20)
+    f_team = load_font(NAME_FONT_CANDIDATES, 19)
+    f_score = load_font(NAME_FONT_CANDIDATES, 18)
     f_head = load_font(NAME_FONT_CANDIDATES, 15)
     f_tbd = load_font(THIN_FONT_CANDIDATES, 20, weight=300)
 
     # Positions de tous les matchs et connecteurs
     boxes, connectors, headers = [], [], []
     centers = []
-    for i in range(ROUND_SIZES[1]):
-        y = TOP + i * (BOX_H + GAP)
-        boxes.append((COL_X[0], y, index.get((1, i))))
+    # Tableau de 8 ou 4 : on commence aux quarts ou aux demies, centrés.
+    first = max(1, min(m["round"] for m in matches))
+    start = first - 1
+    count = ROUND_SIZES[first]
+    step = (ROUND_SIZES[1] / count) * (BOX_H + GAP)
+    for i in range(count):
+        y = TOP + i * step + (step - (BOX_H + GAP)) / 2
+        boxes.append((COL_X[start], y, index.get((first, i))))
         centers.append(y + BOX_H / 2)
     prev = centers
-    for col in range(1, 4):
+    for col in range(start + 1, 4):
         nxt = []
         for j in range(len(prev) // 2):
             c1, c2 = prev[2 * j], prev[2 * j + 1]
@@ -129,12 +125,12 @@ def render(matches, out_path):
             nxt.append(cm)
             boxes.append((COL_X[col], cm - BOX_H / 2, index.get((col + 1, j))))
             xr = COL_X[col - 1] + BOX_W
-            connectors.append((xr, c1, c2, COL_X[col], cm, xr + 25))
+            connectors.append((xr, c1, c2, COL_X[col], cm, xr + 40))
         prev = nxt
     final_y = prev[0] - BOX_H / 2
     third_y = final_y + BOX_H + 120
     boxes.append((COL_X[3], third_y, index.get((5, 0))))
-    for col, text in enumerate(HEADS):
+    for col, text in list(enumerate(HEADS))[start:]:
         headers.append((COL_X[col], TOP - 46, text))
     headers.append((COL_X[3], third_y - 34, "THIRD PLACE GAME"))
 
@@ -161,7 +157,7 @@ def render(matches, out_path):
         d.line([xm, yn, xn, yn], fill=LINE, width=2)
 
     for x, y, m in boxes:
-        draw_box(d, x, y, m, f_score, f_tbd)
+        draw_box(d, x, y, m, f_team, f_score, f_tbd)
 
     img.convert("RGB").save(out_path)
     return out_path

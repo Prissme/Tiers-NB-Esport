@@ -80,18 +80,6 @@ async function listConfigs() {
   return data || [];
 }
 
-async function latestBracket(guildId) {
-  const { data, error } = await state.sb
-    .from('prescup_brackets')
-    .select('image_base64, teams, created_at')
-    .eq('guild_id', guildId)
-    .order('created_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw error;
-  return data ?? null;
-}
-
 // ─── Annonce ────────────────────────────────────────────────────────────────
 
 // Champs de l'embed bracket : maps à H-2, check-in à H-1 (par rapport au début).
@@ -119,22 +107,17 @@ async function announce(cfg, start) {
   const role = roles.find((r) => r.name === PING_ROLE_NAME) ?? null;
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, annonce sans ping.`);
 
-  const bracket = await latestBracket(cfg.guild_id);
-
   const embed = new EmbedBuilder()
-    .setDescription(`# PRISSCUP BRACKET <:info:1584843422102065162>\nThe tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).`)
+    .setDescription(`# PRISSCUP <:info:1584843422102065162>\nThe tournament starts <t:${unix(start)}:t> (<t:${unix(start)}:R>).\nThe bracket is drawn at start time, with the teams that checked in.`)
     .setColor(0xffc440)
     .addFields(scheduleFields(start));
-  const files = [];
-  if (bracket?.image_base64) {
-    files.push(new AttachmentBuilder(Buffer.from(bracket.image_base64, 'base64'), { name: 'bracket.png' }));
-    embed.setImage('attachment://bracket.png');
-  }
+  const image = await announcementImage(cfg.guild_id);
+  if (image.imageRef) embed.setImage(image.imageRef);
 
   await channel.send({
     content: role ? `||<@&${role.id}>||` : null, // ping en spoiler
     embeds: [embed],
-    files,
+    files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
   });
   state.log(`[Prescup] Annonce envoyée pour ${start.toISOString()} (guild ${cfg.guild_id}).`);
@@ -191,12 +174,15 @@ async function tick() {
 
       const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
       if (now >= announceAt && new Date(cfg.setup_at) <= announceAt && !sameStart(cfg.last_announced_start)) {
-        // Une seule vérification à H-4 : complet = tirage + annonce, sinon on attend l'admin.
-        // (require ici : tournament.js charge déjà ce module)
-        const done = await require('./tournament').autoDraw(cfg, start);
-        if (!done) state.log(`[Prescup] H-4 : bracket non tiré automatiquement (guild ${cfg.guild_id}).`);
+        await announce(cfg, start);
         const { error } = await state.sb.from('prescup_config').update({ last_announced_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
         if (error) throw error;
+      }
+
+      // H-1 : ouverture du check-in (le bracket est tiré à l'heure du tournoi).
+      if (now >= new Date(start.getTime() - CHECKIN_BEFORE_MS)) {
+        // require ici : tournament.js charge déjà ce module
+        await require('./tournament').prepare(cfg, start);
       }
 
       const mapsAt = new Date(start.getTime() - MAPS_BEFORE_MS);
@@ -281,7 +267,7 @@ async function handleSetupSlash(interaction) {
         `✅ Tournoi réglé sur ${String(hour).padStart(2, '0')}:00 (heure belge) dans ce salon.\n` +
         `Prochain tournoi : <t:${unix(start)}:F>\n` +
         `Numéro de l'édition : #${saved.data?.edition || 1}\n` +
-        `Bracket auto (si les équipes sont au complet) : <t:${unix(announceAt)}:F>`
+        `Annonce du tournoi : <t:${unix(announceAt)}:F>`
     });
   } catch (err) {
     state.errorLog('/setup tournament failed:', err);

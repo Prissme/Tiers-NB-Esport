@@ -2247,6 +2247,7 @@ async function loadActiveTournaments(guildId) {
     // Petite finale non jouée : on l'ignore (les deux demi-finalistes perdants sont 3es).
     const played = (matches || []).filter((m) => m.round !== 5 || (m.status === 'done' && m.winner_key));
     const done = played.filter((m) => m.status === 'done' && m.winner_key).length;
+    if (!played.length) continue; // tournoi annulé
     list.push({ id: st.guild_id, start: Math.floor(new Date(st.start_at).getTime() / 1000), cupName, matches: played, done });
   }
   return { list, alreadyApplied };
@@ -2405,7 +2406,7 @@ async function handleValidateTournamentSlash(interaction) {
 
     const chosen = active.find((t) => t.id === selection.values[0]);
     if (!chosen.matches.length || chosen.done < chosen.matches.length) {
-      await reply(`❌ « ${chosen.cupName} » n'est pas terminé : ${chosen.done}/${chosen.matches.length} matchs enregistrés. Utilise \`/report score\`.`);
+      await reply(`❌ « ${chosen.cupName} » n'est pas terminé : ${chosen.done}/${chosen.matches.length} matchs enregistrés. Utilise \`/tournoi\` (Scores).`);
       return;
     }
 
@@ -2872,9 +2873,7 @@ async function handleAdminSlashCommand(interaction) {
       'blacklist',
       'setup',
       'testflow',
-      'start',
-      'report',
-      'suivi'
+      'tournoi'
     ].includes(command)
   ) {
     return false;
@@ -3063,18 +3062,8 @@ async function handleAdminSlashCommand(interaction) {
     return true;
   }
 
-  if (command === 'start') {
-    await tournament.handleStartSlash(interaction);
-    return true;
-  }
-
-  if (command === 'suivi') {
-    await require('./suivi').handleSlash(interaction);
-    return true;
-  }
-
-  if (command === 'report') {
-    await tournament.handleReportSlash(interaction);
+  if (command === 'tournoi') {
+    await tournament.handleTournoiSlash(interaction);
     return true;
   }
 

@@ -9,11 +9,11 @@ const isSandbox = (guildId) => Boolean(process.env.TEST_GUILD_ID)
   && process.env.TEST_GUILD_ID !== process.env.DISCORD_GUILD_ID
   && guildId === process.env.TEST_GUILD_ID;
 const isBot = (key) => String(key).startsWith('bot ');
-const ABSENT = 'bot 01'; // ne fait pas son check-in : teste le remplacement et Restore
+const ABSENT = 'bot 01'; // ne fait pas son check-in : teste l'absence
 
 const STEPS = [
-  ['fill', '1. Remplir (robots)'], ['maps', '2. Maps'], ['bracket', '3. Bracket'], ['checkin', '4. Check-in'],
-  ['close', '5. Fermer check-in'], ['start', '6. Lancer'], ['bots', '7. Jouer les robots'], ['reset', 'Tout effacer']
+  ['fill', '1. Remplir (robots)'], ['maps', '2. Maps'], ['checkin', '3. Check-in'],
+  ['close', '4. Tirer le bracket'], ['start', '5. Lancer'], ['bots', '6. Jouer les robots'], ['reset', 'Tout effacer']
 ];
 
 const state = { sb: null, errorLog: () => {} };
@@ -110,15 +110,14 @@ async function run(step, guild, userId) {
   const cfg = check(await state.sb.from('prescup_config').select('*').eq('guild_id', guild.id).maybeSingle());
   if (!cfg) throw new Error('Tape d\'abord !test.');
   if (step === 'maps') { await prescup.postMaps(cfg); return 'Maps envoyées.'; }
-  if (step === 'bracket') {
+  if (step === 'checkin') {
     await addMyTeam(guild.id, userId);
-    const done = await tournament.autoDraw(cfg, prescup.nextBrusselsStart(cfg.start_hour, new Date()));
-    return done ? 'Bracket tiré.' : 'Pas de tirage : il manque des équipes, ou il est déjà fait.';
+    const opened = await tournament.prepare(cfg, prescup.nextBrusselsStart(cfg.start_hour, new Date()));
+    return opened ? 'Check-in ouvert : réagis avant de tirer le bracket.' : 'Déjà fait : utilise « Tout effacer ».';
   }
 
   const st = await live.getState(guild.id);
   const need = (status) => { if (st?.status !== status) throw new Error('Pas le bon moment : suis les boutons dans l\'ordre.'); };
-  if (step === 'checkin') { need('draft'); await live.openCheckin(guild, st); return 'Check-in ouvert : réagis avant de le fermer.'; }
   if (step === 'close') { need('checkin'); await live.closeCheckin(guild, st); return 'Check-in fermé.'; }
   if (step === 'start') { need('closed'); await live.startTournament(guild, st); return 'Round 1 lancé.'; }
 

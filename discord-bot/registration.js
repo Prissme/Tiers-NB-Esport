@@ -767,5 +767,7 @@ module.exports = {
   promoteFromWaitlist,
   listEntries,
   handleRegistrationBulkDelete,
-  TEAM_CAP
+  TEAM_CAP,
+  eligibilityIssue,
+  conflictWith
 };

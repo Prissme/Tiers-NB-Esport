@@ -29,8 +29,8 @@ const STEPS = [
   { id: 'close', label: 'Fermer le check-in', detail: 'Ferme le check-in (aucune équipe retirée en test)' },
   { id: 'chat', label: 'Tournament Chat (S-5 min)', detail: 'Crée le salon tournament-chat' },
   { id: 'round1', label: 'Lancement du round 1', detail: 'Pings et embeds des matchs du premier round' },
-  { id: 'dodge', label: '/report dodge', detail: 'Forfait sur le tournoi de test : fait avancer le bracket' },
-  { id: 'score', label: '/report score', detail: 'Résultat 2-0 / 2-1 sur le tournoi de test : fait avancer le bracket' },
+  { id: 'dodge', label: 'Exclure une équipe', detail: 'Forfait sur le tournoi de test : fait avancer le bracket' },
+  { id: 'score', label: 'Score', detail: 'Résultat 2-0 / 2-1 sur le tournoi de test : fait avancer le bracket' },
   { id: 'results', label: 'Annonce des résultats', detail: 'Poste l\'annonce 🏆 / 🥈 ici, sans ping réel et sans changer le numéro d\'édition' },
   { id: 'reset', label: 'Reset tournoi de test', detail: 'Supprime le tournoi de test (le vrai tournoi n\'est jamais touché)' }
 ];

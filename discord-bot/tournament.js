@@ -1,7 +1,7 @@
 'use strict';
 
 // Tournoi officiel : tirage (/start bracket), check-in (S-1h), fermeture (S-5 min) avec remplacement
-// des absents, salon Tournament Chat, lancement (round 1), résultats par dodge (/report dodge).
+// des absents, salon Tournament Chat, lancement (round 1), résultats par forfait (/tournoi).
 //
 // Sécurité : seuls les rôles d'équipe enregistrés (team_roles), « tournament ping » et, pour l'annonce
 // des résultats, les rôles « competitive » et « daily prisscup » sont mentionnés.
@@ -22,10 +22,10 @@ const {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder
 } = require('discord.js');
-const { renderBracketPng, renderBracketFromMatches } = require('./bracket/bracket');
+const { renderBracketFromMatches } = require('./bracket/bracket');
 const { roundMapsField, FIRST_ROUND } = require('./maps');
 const { findTournamentPingRole, onTeamWithdrawn, onTeamValidated } = require('./roles');
-const { nextBrusselsStart, announce, bracketSize } = require('./prescup');
+const { nextBrusselsStart, bracketSize } = require('./prescup');
 const registration = require('./registration');
 const { announcementImage } = require('./prescup');
 
@@ -45,12 +45,18 @@ const firstRoundOf = (matches) => Math.min(...matches.map((m) => m.round));
 
 // teams = liste déjà mélangée ({ team_key, team_name }) ; renvoie toutes les lignes de matchs.
 function buildMatchRows(scope, teams) {
-  const first = FIRST_ROUND[teams.length];
+  // Tableau de 4, 8 ou 16 ; les places manquantes sont des qualifications d'office.
+  const size = teams.length <= 4 ? 4 : teams.length <= 8 ? 8 : Math.max(16, teams.length);
+  const first = FIRST_ROUND[size];
+  const byes = size - teams.length;
+  const byeOrder = size === 16 ? [0, 7, 3, 4, 1, 6, 2, 5] : size === 8 ? [0, 3, 1, 2] : [0, 1];
+  const byeSlots = new Set(byeOrder.slice(0, byes));
+  const queue = [...teams];
   const rows = [];
   for (let round = first; round <= 5; round++) {
     for (let idx = 0; idx < ROUND_SIZES[round]; idx++) {
-      const a = round === first ? teams[2 * idx] : null;
-      const b = round === first ? teams[2 * idx + 1] : null;
+      const a = round === first ? queue.shift() : null;
+      const b = round === first && !byeSlots.has(idx) ? queue.shift() : null;
       rows.push({
         guild_id: scope, round, idx,
         a_key: a?.team_key ?? null, a_name: a?.team_name ?? null,
@@ -59,7 +65,16 @@ function buildMatchRows(scope, teams) {
       });
     }
   }
-  return rows;
+  // Qualifié d'office : match déjà gagné, équipe placée au tour suivant.
+  for (const m of rows.filter((x) => x.round === first && x.a_key && !x.b_key)) {
+    Object.assign(m, { status: 'done', winner_key: m.a_key });
+    const next = rows.find((x) => x.round === first + 1 && x.idx === Math.floor(m.idx / 2));
+    const side = m.idx % 2 === 0 ? 'a' : 'b';
+    next[`${side}_key`] = m.a_key;
+    next[`${side}_name`] = m.a_name;
+  }
+  // Mêmes colonnes sur toutes les lignes pour l'insertion groupée.
+  return rows.map((m) => ({ winner_key: null, ...m }));
 }
 
 const state = { client: null, sb: null, log: () => {}, warn: () => {}, errorLog: () => {} };
@@ -217,9 +232,11 @@ async function archiveTournament(guildId, st) {
   if (mErr) throw mErr;
 }
 
-// ─── Tirage : /start bracket ────────────────────────────────────────────────
+// ─── Ouverture du tournoi (check-in) ───────────────────────────────────────
 
 const DEFAULT_CUP_NAME = 'Daily PrissCup';
+const MAX_TEAMS = 16; // le rendu du bracket et les inscriptions sont limités à 16
+const MIN_TEAMS = 4;
 
 async function configuredCupName(guildId, edition) {
   const { data, error } = await state.sb.from('registration_channels').select('cup_name').eq('guild_id', guildId).limit(1).maybeSingle();
@@ -227,111 +244,42 @@ async function configuredCupName(guildId, edition) {
   return data?.cup_name || `${DEFAULT_CUP_NAME} #${edition || 1}`;
 }
 
-async function drawBracket(guild) {
-  const current = await getState(guild.id);
-  if (current && ['checkin', 'closed', 'live'].includes(current.status)) {
-    throw new Error('Un tournoi est déjà en cours sur ce serveur : pas de nouveau tirage.');
-  }
-  const regChannel = await registrationChannelId(guild.id);
-  if (!regChannel) throw new Error('Aucun salon d\'inscription configuré (/registration).');
-  const prescup = await state.sb.from('prescup_config').select('*').eq('guild_id', guild.id).maybeSingle();
-  if (prescup.error) throw prescup.error;
-  if (!prescup.data) throw new Error('Pas de /setup tournament : impossible de connaître l\'heure du tournoi.');
-  const start = nextBrusselsStart(prescup.data.start_hour, new Date());
-
-  const size = await bracketSize(guild.id);
-  const { data: entries, error } = await state.sb
-    .from('registration_entries')
-    .select('team_name, team_key')
-    .eq('channel_id', regChannel)
-    .eq('status', 'validated');
-  if (error) throw error;
-  if ((entries || []).length !== size) {
-    throw new Error(`${size} équipes validées nécessaires (${(entries || []).length} trouvées). Tu peux changer le max avec /registration.`);
-  }
-
-  const cupName = await configuredCupName(guild.id, prescup.data.edition);
-  // Un nom déjà appliqué bloquerait les points : on le signale dès le tirage.
-  if (!sandbox.isSandbox(guild.id)) {
-    const applied = await state.sb.from('lfn_applied_cups').select('cup_name').eq('cup_name', cupName).maybeSingle();
-    if (applied.error) throw applied.error;
-    if (applied.data) throw new Error(`« ${cupName} » a déjà reçu ses points : change le nom avec /registration (nom).`);
-  }
-
-  const teams = [...entries].sort(() => Math.random() - 0.5);
-  const png = await renderBracketPng(teams.map((t) => t.team_name), 'PRISSCUP');
-
-  const { error: bErr } = await state.sb.from('prescup_brackets').insert({
-    guild_id: guild.id,
-    image_base64: png.toString('base64'),
-    teams: teams.map((t) => t.team_name)
-  });
-  if (bErr) throw bErr;
-
-  // Matchs : premier round rempli, les suivants vides (remplis au fil des résultats).
-  if (current?.status === 'done') await archiveTournament(guild.id, current);
-  await state.sb.from('tournament_matches').delete().eq('guild_id', guild.id);
-  const { error: mErr } = await state.sb.from('tournament_matches').insert(buildMatchRows(guild.id, teams));
-  if (mErr) throw mErr;
-
-  const { error: sErr } = await state.sb.from('tournament_state').upsert({
-    guild_id: guild.id,
-    channel_id: prescup.data.channel_id, // le salon de /setup tournament
-    start_at: start.toISOString(),
-    status: 'draft',
-    cup_name: cupName,
-    checkin_message_id: null,
-    chat_channel_id: null
-  }, { onConflict: 'guild_id' });
-  if (sErr) throw sErr;
-  return { start, cfg: prescup.data };
-}
-
-// H-4 : tirage + annonce seulement si les équipes sont au complet et que rien n'a été tiré à la main.
-async function autoDraw(cfg, start) {
+// Crée le tournoi (sans bracket) et ouvre le check-in. Renvoie false s'il n'y a rien à faire.
+async function prepare(cfg, start) {
   const current = await getState(cfg.guild_id);
-  if (current?.status === 'draft' && new Date(current.start_at).getTime() === start.getTime()) return false;
-
-  const regChannel = await registrationChannelId(cfg.guild_id);
-  if (!regChannel) return false;
-  const size = await bracketSize(cfg.guild_id);
-  const { data, error } = await state.sb.from('registration_entries').select('team_key').eq('channel_id', regChannel).eq('status', 'validated');
-  if (error) throw error;
-  if ((data || []).length !== size) return false;
-
+  if (current && ['checkin', 'closed', 'live'].includes(current.status)) return false;
+  if (current && new Date(current.start_at).getTime() === start.getTime()) {
+    // « draft » = le message de check-in n'a pas pu partir : on réessaie.
+    if (current.status !== 'draft') return false;
+  } else {
+    if (!(await registrationChannelId(cfg.guild_id))) throw new Error('Aucun salon d\'inscription configuré (/registration).');
+    const cupName = await configuredCupName(cfg.guild_id, cfg.edition);
+    if (!sandbox.isSandbox(cfg.guild_id)) {
+      const applied = await state.sb.from('lfn_applied_cups').select('cup_name').eq('cup_name', cupName).maybeSingle();
+      if (applied.error) throw applied.error;
+      if (applied.data) throw new Error(`« ${cupName} » a déjà reçu ses points : change le numéro avec /setup tournament (edition).`);
+    }
+    if (current?.status === 'done' && (await getMatches(cfg.guild_id)).length) await archiveTournament(cfg.guild_id, current);
+    const del = await state.sb.from('tournament_matches').delete().eq('guild_id', cfg.guild_id);
+    if (del.error) throw del.error;
+    const { error } = await state.sb.from('tournament_state').upsert({
+      guild_id: cfg.guild_id, channel_id: cfg.channel_id, start_at: start.toISOString(), status: 'draft',
+      cup_name: cupName, checkin_message_id: null, chat_channel_id: null
+    }, { onConflict: 'guild_id' });
+    if (error) throw error;
+  }
   const guild = await state.client.guilds.fetch(cfg.guild_id);
-  await drawBracket(guild);
-  await announce(cfg, start);
+  await openCheckin(guild, await getState(cfg.guild_id));
   return true;
 }
 
-async function handleStartSlash(interaction) {
-  const ephemeral = { flags: MessageFlags.Ephemeral };
-  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
-  if (interaction.options.getSubcommand() !== 'bracket') return interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
-
-  await interaction.deferReply(ephemeral);
-  try {
-    const { start, cfg } = await drawBracket(interaction.guild);
-    await announce(cfg, start);
-    await interaction.editReply({ content: `✅ Bracket tiré et annoncé dans <#${cfg.channel_id}>. Tournoi : <t:${unix(start)}:F>. Check-in à <t:${unix(new Date(start.getTime() - CHECKIN_BEFORE_MS))}:t>.` });
-  } catch (err) {
-    state.errorLog('/start bracket failed:', err?.message || err);
-    await interaction.editReply({ content: `❌ ${err?.message || err}` });
-  }
-}
-
-// ─── Check-in ───────────────────────────────────────────────────────────────
-
-// Emoji de check-in : réaction et titre. Dans les réactions, un emoji perso est identifié par son id.
-const CHECKIN_EMOJI = '<:icon_quest:1584856936871108631>';
 const CHECKIN_EMOJI_KEY = 'icon_quest:1584856936871108631';
 const CHECKIN_EMOJI_ID = '1584856936871108631';
 
 function checkinEmbed(closeAt) {
   return new EmbedBuilder()
     .setColor(0x2ecc71)
-    .setDescription(`# PrissCup Check-In ${CHECKIN_EMOJI}\nReact ${CHECKIN_EMOJI} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nTeams with no check-in are removed and replaced by the waitlist.`);
+    .setDescription(`# PrissCup Check-In ${CHECKIN_EMOJI}\nReact ${CHECKIN_EMOJI} to this message to check in your team.\nCheck-in closes <t:${unix(closeAt)}:R> (<t:${unix(closeAt)}:t>).\nThe bracket is drawn when check-in closes, with the teams that checked in (waitlist included).`);
 }
 
 async function openCheckin(guild, st) {
@@ -340,7 +288,8 @@ async function openCheckin(guild, st) {
   const role = await findTournamentPingRole(guild);
   // Le check-in se ferme 55 min après son ouverture (réel comme test).
   const openedAt = new Date();
-  const closeAt = new Date(openedAt.getTime() + CHECKIN_OPEN_MS);
+  // Réel : le check-in ferme à l'heure du tournoi.
+  const closeAt = test ? new Date(openedAt.getTime() + CHECKIN_OPEN_MS) : new Date(st.start_at);
   const embed = checkinEmbed(closeAt);
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
@@ -350,8 +299,8 @@ async function openCheckin(guild, st) {
     files: image.files,
     allowedMentions: { roles: !test && role ? [role.id] : [] }
   });
-  await msg.react(CHECKIN_EMOJI_KEY);
   await setState(st.guild_id, { status: 'checkin', checkin_message_id: msg.id, checkin_opened_at: openedAt.toISOString() });
+  await msg.react(CHECKIN_EMOJI_KEY).catch((err) => state.warn('Check-in: réaction impossible:', err?.message || err));
 }
 
 // Tous les membres qui ont réagi au message de check-in, quel que soit l'emoji utilisé.
@@ -374,59 +323,73 @@ async function checkedInUserIds(channel, messageId) {
 // Titulaires, remplaçants, coach et manager : un seul suffit pour valider le check-in.
 const teamMemberIds = (entry) => [...(entry.player_ids || []), ...(entry.sub_ids || []), entry.coach_id, entry.manager_id].filter(Boolean);
 
-// Ferme le check-in : retire les équipes sans joueur présent et les remplace par la waitlist.
-async function closeCheckin(guild, st) {
-  const channel = await state.client.channels.fetch(st.channel_id);
-  const reactors = await checkedInUserIds(channel, st.checkin_message_id);
+// Choisit les équipes présentes (validées puis liste d'attente) et tire le bracket.
+// Peut être relancé sans dégât après une erreur.
+async function drawFromCheckin(guild, st, reactors) {
+  if ((await getMatches(st.guild_id)).length) return true; // déjà tiré
   const regChannel = await registrationChannelId(guild.id);
-  const regChannelObj = regChannel ? await state.client.channels.fetch(regChannel) : null;
-  const report = [];
-  const restoreButtons = [];
+  const { data, error } = await state.sb.from('registration_entries').select('*')
+    .eq('channel_id', regChannel).in('status', ['validated', 'waitlist']).order('created_at', { ascending: true });
+  if (error) throw error;
+  const isHere = (e) => teamMemberIds(e).some((id) => reactors.has(id))
+    || (sandbox.isSandbox(guild.id) && sandbox.isBot(e.team_key) && e.team_key !== sandbox.ABSENT);
+  const ordered = [...data.filter((e) => e.status === 'validated'), ...data.filter((e) => e.status === 'waitlist')];
+  const chosen = [];
+  for (const entry of ordered.filter(isHere)) {
+    if (chosen.length >= MAX_TEAMS) break;
+    if (entry.status === 'waitlist') {
+      const issue = (await registration.eligibilityIssue(entry.player_ids, entry.sub_ids, [entry.coach_id, entry.manager_id].filter(Boolean)))
+        ?? registration.conflictWith(entry, chosen);
+      if (issue) continue;
+    }
+    chosen.push(entry);
+  }
+  if (chosen.length < MIN_TEAMS) return false;
 
-  // Tournoi de test : jamais de retrait ni de remplacement sur de vraies équipes.
-  const isTest = st.guild_id.startsWith(TEST_PREFIX);
-  const matches = isTest ? [] : (await getMatches(st.guild_id)).filter((m, _, all) => m.round === firstRoundOf(all));
-  for (const match of matches) {
-    for (const side of ['a', 'b']) {
-      const key = match[`${side}_key`];
-      if (!key) continue;
-      const { data: entry } = await state.sb.from('registration_entries').select('*').eq('channel_id', regChannel).eq('team_key', key).eq('status', 'validated').maybeSingle();
-      if (!entry) continue;
-      if (teamMemberIds(entry).some((id) => reactors.has(id))) continue;
-      // Serveur de test : les robots sont présents, sauf un (pour tester le remplacement).
-      if (sandbox.isSandbox(guild.id) && sandbox.isBot(key) && key !== sandbox.ABSENT) continue;
+  const setEntry = async (entry, status, reason) => {
+    const res = await state.sb.from('registration_entries').update({ status, reason }).eq('message_id', entry.message_id);
+    if (res.error) throw res.error;
+  };
+  for (const entry of data.filter((e) => e.status === 'validated' && !isHere(e))) {
+    await setEntry(entry, 'invalid', 'no check-in');
+    await onTeamWithdrawn(guild, state.sb, entry).catch((err) => state.warn('Check-in: rôle non supprimé:', err?.message || err));
+  }
+  for (const entry of chosen.filter((e) => e.status === 'waitlist')) {
+    await setEntry(entry, 'validated', null);
+    await onTeamValidated(guild, state.sb, entry).catch((err) => state.warn('Check-in: rôle non créé:', err?.message || err));
+  }
 
-      // Absent : rôle d'équipe supprimé, entrée marquée invalide, puis remplacement par la waitlist.
-      const oldName = match[`${side}_name`];
-      await state.sb.from('registration_entries').update({ status: 'invalid', reason: 'no check-in' }).eq('message_id', entry.message_id);
-      await onTeamWithdrawn(guild, state.sb, entry).catch((err) => state.warn('Check-in: rôle non supprimé:', err?.message || err));
+  // Mélange de Fisher-Yates (équitable)
+  for (let i = chosen.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
+  }
+  const res = await state.sb.from('tournament_matches').insert(buildMatchRows(st.guild_id, chosen));
+  if (res.error) throw res.error;
+  return true;
+}
 
-      const replacement = regChannelObj ? await registration.promoteFromWaitlist(regChannelObj, regChannel) : null;
-      const patch = replacement
-        ? { [`${side}_key`]: replacement.team_key, [`${side}_name`]: replacement.team_name }
-        : { [`${side}_key`]: null, [`${side}_name`]: null };
-      await state.sb.from('tournament_matches').update(patch).eq('id', match.id);
-      restoreButtons.push(new ButtonBuilder()
-        .setCustomId(`tm:restore:${match.id}:${side}:${entry.message_id}`)
-        .setLabel(`Restore ${oldName}`.slice(0, 80))
-        .setStyle(ButtonStyle.Secondary));
-      report.push(replacement ? `**${oldName}** removed (no check-in) → replaced by **${replacement.team_name}**` : `**${oldName}** removed (no check-in), **no replacement** in the waitlist`);
+// Ferme le check-in et tire le bracket ; startTournament lance ensuite les matchs.
+async function closeCheckin(guild, st) {
+  const test = isTestState(st); // les tournois de test ont déjà leur bracket
+  if (!test) {
+    const channel = await state.client.channels.fetch(st.channel_id);
+    const reactors = await checkedInUserIds(channel, st.checkin_message_id);
+    if (!(await drawFromCheckin(guild, st, reactors))) {
+      await setState(st.guild_id, { status: 'done' });
+      await channel.send({ content: `❌ Tournament cancelled: fewer than ${MIN_TEAMS} teams checked in.`, allowedMentions: { parse: [] } });
+      return false;
     }
   }
-
-  // Salon Tournament Chat (même catégorie que le salon d'inscription)
-  await createChatChannel(guild, st, regChannelObj);
-  await setState(st.guild_id, { status: 'closed' });
-  // Boutons admin pour rétablir une équipe retirée à tort (5 par ligne, 5 lignes maximum).
-  const components = [];
-  for (let i = 0; i < Math.min(restoreButtons.length, 25); i += 5) {
-    components.push(new ActionRowBuilder().addComponents(restoreButtons.slice(i, i + 5)));
+  if (!st.chat_channel_id) {
+    const regChannel = await registrationChannelId(guild.id);
+    const regChannelObj = regChannel ? await state.client.channels.fetch(regChannel).catch(() => null) : null;
+    // Sans salon de chat, les matchs partent dans le salon du tournoi.
+    await createChatChannel(guild, st, regChannelObj).catch((err) => state.errorLog('Salon de chat:', err?.message || err));
   }
-  await channel.send({
-    components,
-    embeds: [new EmbedBuilder().setTitle('🔒 Check-in closed').setColor(0x95a5a6).setDescription(report.length ? report.join('\n') : 'Every team checked in.')],
-    allowedMentions: { parse: [] }
-  });
+  await setState(st.guild_id, { status: 'closed' });
+  if (!test) await postBracket(guild, { ...st, chat_channel_id: null }).catch((err) => state.errorLog('Annonce du bracket:', err?.message || err));
+  return true;
 }
 
 async function createChatChannel(guild, st, regChannelObj) {
@@ -467,12 +430,19 @@ async function sendChatWelcome(chat, guild, { ping = true } = {}) {
 
 // ─── Lancement et matchs ────────────────────────────────────────────────────
 
+const pinging = new Set();
+const failures = new Map();
 async function pingMatch(guild, st, match) {
-  const channel = await tournamentChannel(guild, st);
-  const test = isTestState(st);
-  const members = await membersFor(guild, [match.a_key, match.b_key]);
-  await sendMatchLaunch(channel, guild, match, members, test, sizeOf(await getMatches(st.guild_id)));
-  await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
+  if (pinging.has(match.id)) return;
+  pinging.add(match.id);
+  try {
+    const channel = await tournamentChannel(guild, st);
+    const members = await membersFor(guild, [match.a_key, match.b_key]);
+    await sendMatchLaunch(channel, guild, match, members, isTestState(st), sizeOf(await getMatches(st.guild_id)));
+    await markPinged(match);
+  } finally {
+    pinging.delete(match.id);
+  }
 }
 
 // Membres validés par équipe (titulaires, remplaçants, coach, manager).
@@ -553,29 +523,20 @@ async function markPinged(match) {
   await state.sb.from('tournament_matches').update({ pinged: true, status: 'live' }).eq('id', match.id);
 }
 
-// Lance le round 1. En test, on peut le relancer autant de fois qu'on veut (force).
-// Renvoie le nombre de matchs envoyés.
+// Lance tous les matchs prêts. Renvoie le nombre de matchs envoyés.
 async function startTournament(guild, st, channelOverride = null, { force = false } = {}) {
   await setState(st.guild_id, { status: 'live' });
-  const all = await getMatches(st.guild_id);
-  const size = sizeOf(all);
-  // Équipe seule (adversaire retiré au check-in, sans remplaçant) : elle passe au round suivant.
-  const first = firstRoundOf(all);
-  for (const m of all.filter((x) => x.round === first && x.status !== 'done' && Boolean(x.a_key) !== Boolean(x.b_key))) {
-    const s = m.a_key ? 'a' : 'b';
-    await state.sb.from('tournament_matches').update({ winner_key: m[`${s}_key`], status: 'done' }).eq('id', m.id);
-    await placeInSlot(guild, st, m.round + 1, Math.floor(m.idx / 2), m.idx % 2 === 0 ? 'a' : 'b', { key: m[`${s}_key`], name: m[`${s}_name`] });
+  const ready = (await getMatches(st.guild_id)).filter((m) => m.status !== 'done' && m.a_key && m.b_key && (force || !m.pinged));
+  // Sans chat, dans le salon où le test a été lancé.
+  const target = !st.chat_channel_id && channelOverride ? { ...st, chat_channel_id: channelOverride.id } : st;
+  for (const match of ready) {
+    if (!force && (failures.get(match.id) || 0) >= 3) continue;
+    await pingMatch(guild, target, match).catch((err) => {
+      failures.set(match.id, (failures.get(match.id) || 0) + 1);
+      state.errorLog(`Match ${match.a_name} vs ${match.b_name} non lancé:`, err?.message || err);
+    });
   }
-  const round1 = all.filter((m) => m.round === firstRoundOf(all) && m.a_key && m.b_key && (force || !m.pinged));
-  if (round1.length === 0) return 0;
-  const members = await membersFor(guild, round1.flatMap((m) => [m.a_key, m.b_key]));
-  // Matchups dans le Tournament Chat ; sans chat, dans le salon où le test a été lancé.
-  const channel = st.chat_channel_id ? await state.client.channels.fetch(st.chat_channel_id) : (channelOverride ?? (await tournamentChannel(guild, st)));
-  for (const match of round1) {
-    await sendMatchLaunch(channel, guild, match, members, isTestState(st), size);
-    await markPinged(match);
-  }
-  return round1.length;
+  return ready.length;
 }
 
 // Test du round 1 sans tournoi : matchs fictifs, même format que le vrai lancement.
@@ -589,9 +550,10 @@ async function testRound1Demo(channel) {
 async function placeInSlot(guild, st, round, idx, side, team) {
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('guild_id', st.guild_id).eq('round', round).eq('idx', idx).single();
   if (error) throw error;
-  const { error: slotError } = await state.sb.from('tournament_matches').update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id);
+  // La ligne relue après écriture voit aussi l'autre équipe si elle vient d'arriver.
+  const { data: updated, error: slotError } = await state.sb.from('tournament_matches')
+    .update({ [`${side}_key`]: team.key, [`${side}_name`]: team.name }).eq('id', match.id).select().single();
   if (slotError) throw slotError;
-  const updated = { ...match, [`${side}_key`]: team.key, [`${side}_name`]: team.name };
   if (updated.a_key && updated.b_key && !updated.pinged) await pingMatch(guild, st, updated);
 }
 
@@ -801,23 +763,7 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
   await postBracket(guild, st, result);
 }
 
-// Menu /report dodge : équipes des matchs non terminés qui ont un adversaire connu.
-async function handleReportSlash(interaction) {
-  const ephemeral = { flags: MessageFlags.Ephemeral };
-  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
-  if (interaction.options.getSubcommand() !== 'dodge') return interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
-  return showDodgeMenu(interaction);
-}
-
-async function handleReportSlashAny(interaction) {
-  const ephemeral = { flags: MessageFlags.Ephemeral };
-  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
-  const sub = interaction.options.getSubcommand();
-  if (sub === 'dodge') return showDodgeMenu(interaction);
-  if (sub === 'score') return showScoreMenu(interaction);
-  return interaction.reply({ content: '❌ Sous-commande inconnue.', ...ephemeral });
-}
-
+// Menu « exclure » : équipes des matchs non terminés qui ont un adversaire connu.
 async function showDodgeMenu(interaction, scope = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   const matches = (await getMatches(scope ?? interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
@@ -838,7 +784,7 @@ async function showDodgeMenu(interaction, scope = null) {
   await interaction.reply({ content: 'Choisis l\'équipe éliminée (forfait) :', components: rows, ...ephemeral });
 }
 
-// /report score : match en cours -> vainqueur -> 2-0 ou 2-1. Chaque étape est un menu.
+// Menu de score (testflow) : match en cours -> vainqueur -> 2-0 ou 2-1. Chaque étape est un menu.
 async function showScoreMenu(interaction, scope = null) {
   const ephemeral = { flags: MessageFlags.Ephemeral };
   const matches = (await getMatches(scope ?? interaction.guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
@@ -903,43 +849,6 @@ async function handleScoreSets(interaction) {
   await interaction.editReply({ content: `✅ Résultat enregistré : ${match[`${winnerSide}_name`]} ${score}.`, components: [] });
 }
 
-// Rétablit une équipe retirée au check-in. Le remplaçant éventuel retourne en waitlist.
-async function restoreTeam(interaction, match, side, entryId) {
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const done = (content) => interaction.editReply({ content });
-  const st = await getState(match.guild_id);
-  if (!st || st.status === 'done') return done('❌ Ce tournoi est terminé.');
-
-  const { data: entry, error } = await state.sb.from('registration_entries').select('*').eq('message_id', entryId).maybeSingle();
-  if (error) throw error;
-  if (!entry || entry.status !== 'invalid' || entry.reason !== 'no check-in') return done('Cette équipe est déjà rétablie ou son inscription a changé.');
-
-  const guild = interaction.guild;
-  const occupant = match[`${side}_key`];
-  if (occupant) {
-    const { data: other, error: oError } = await state.sb.from('registration_entries').select('*')
-      .eq('channel_id', entry.channel_id).eq('team_key', occupant).eq('status', 'validated').maybeSingle();
-    if (oError) throw oError;
-    if (other) {
-      const { error: wError } = await state.sb.from('registration_entries').update({ status: 'waitlist', reason: null }).eq('message_id', other.message_id);
-      if (wError) throw wError;
-      await onTeamWithdrawn(guild, state.sb, other).catch((err) => state.warn('Restore: rôle non supprimé:', err?.message || err));
-    }
-  }
-
-  const { error: vError } = await state.sb.from('registration_entries').update({ status: 'validated', reason: null }).eq('message_id', entryId);
-  if (vError) throw vError;
-  await onTeamValidated(guild, state.sb, entry).catch((err) => state.warn('Restore: rôle non recréé:', err?.message || err));
-
-  const updated = { ...match, [`${side}_key`]: entry.team_key, [`${side}_name`]: entry.team_name };
-  const { error: mError } = await state.sb.from('tournament_matches')
-    .update({ [`${side}_key`]: entry.team_key, [`${side}_name`]: entry.team_name }).eq('id', match.id);
-  if (mError) throw mError;
-  // Tournoi déjà lancé : on (re)lance le match avec les bons noms.
-  if (st.status === 'live' && updated.a_key && updated.b_key) await pingMatch(guild, st, updated);
-  return done(`✅ **${entry.team_name}** est de retour dans le bracket.`);
-}
-
 // Boutons admin d'un matchup : « X wins » -> choix du score -> résultat enregistré.
 // Message « à confirmer » envoyé à l'équipe adverse.
 function postReport(channel, match, side, score, reporterSide, opponents) {
@@ -972,10 +881,6 @@ async function handleMatchButton(interaction) {
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
   if (match.status === 'done') return interaction.reply({ content: 'This match is already over.', ...ephemeral });
-  if (action === 'restore') {
-    if (!admin) return interaction.reply({ content: '❌ Admins only.', ...ephemeral });
-    return restoreTeam(interaction, match, side, score);
-  }
 
   // Côté (« a » / « b ») de la personne qui clique, d'après les membres validés des deux équipes.
   const members = await membersFor(interaction.guild, [match.a_key, match.b_key].filter(Boolean));
@@ -1052,29 +957,108 @@ async function handleDodgeSelect(interaction) {
 
 // ─── Tick (planificateur) ───────────────────────────────────────────────────
 
+let ticking = false;
 async function tick() {
-  const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['draft', 'checkin', 'closed']);
-  if (error) throw error;
-  const now = Date.now();
-  for (const st of states || []) {
-    if (sandbox.isSandbox(st.guild_id)) continue; // serveur de test : boutons uniquement
-    try {
-      const test = isTestState(st);
-      const guild = await state.client.guilds.fetch(st.guild_id.replace(TEST_PREFIX, ''));
-      const start = new Date(st.start_at).getTime();
-      const openedAt = st.checkin_opened_at ? new Date(st.checkin_opened_at).getTime() : null;
-      // Test : seule la fermeture automatique du check-in (55 min) est planifiée.
-      if (test) {
-        if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
-        continue;
+  if (ticking) return;
+  ticking = true;
+  try {
+    const { data: states, error } = await state.sb.from('tournament_state').select('*').in('status', ['checkin', 'closed', 'live']);
+    if (error) throw error;
+    const now = Date.now();
+    for (const st of states || []) {
+      if (sandbox.isSandbox(st.guild_id)) continue; // serveur de test : boutons uniquement
+      try {
+        const test = isTestState(st);
+        const guild = await state.client.guilds.fetch(st.guild_id.replace(TEST_PREFIX, ''));
+        const openedAt = st.checkin_opened_at ? new Date(st.checkin_opened_at).getTime() : null;
+        // Test : seule la fermeture automatique du check-in (55 min) est planifiée.
+        if (test) {
+          if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
+          continue;
+        }
+        if (st.status === 'checkin' && now >= new Date(st.start_at).getTime()) {
+          if (await closeCheckin(guild, st)) await startTournament(guild, await getState(st.guild_id));
+        } else if (st.status === 'closed' || st.status === 'live') {
+          // Reprise : lance les matchs prêts qui n'ont pas été envoyés (plantage, erreur Discord).
+          await startTournament(guild, st);
+        }
+      } catch (err) {
+        state.errorLog('Tournament tick failed:', err?.message || err);
       }
-      if (st.status === 'draft' && now >= start - CHECKIN_BEFORE_MS) await openCheckin(guild, st);
-      else if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
-      else if (st.status === 'closed' && now >= start) await startTournament(guild, await getState(st.guild_id));
-    } catch (err) {
-      state.errorLog('Tournament tick failed:', err?.message || err);
     }
+  } finally {
+    ticking = false;
   }
+}
+
+// ─── /tournoi : panneau admin ───────────────────────────────────────────────
+
+const ACTIVE = ['checkin', 'closed', 'live'];
+
+async function panel(guildId, note = '') {
+  const st = await getState(guildId);
+  const active = st && ACTIVE.includes(st.status);
+  const button = (id, label, style, disabled = false) => new ButtonBuilder().setCustomId(`tj:${id}`).setLabel(label).setStyle(style).setDisabled(disabled);
+  const label = { checkin: 'check-in ouvert', closed: 'lancement', live: 'matchs en cours' }[st?.status] || 'aucun tournoi en cours';
+  return {
+    content: `${note}**Tournoi** · ${label}`,
+    components: [new ActionRowBuilder().addComponents(
+      st?.status === 'checkin'
+        ? button('launch', 'Lancer maintenant', ButtonStyle.Success)
+        : button('open', 'Ouvrir le check-in', ButtonStyle.Success, Boolean(active)),
+      button('scores', 'Scores', ButtonStyle.Primary, !st),
+      button('dodge', 'Exclure une équipe', ButtonStyle.Secondary, st?.status !== 'live'),
+      button('cancel', 'Annuler', ButtonStyle.Danger, !active)
+    )]
+  };
+}
+
+async function handleTournoiSlash(interaction) {
+  const ephemeral = { flags: MessageFlags.Ephemeral };
+  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Commande réservée aux admins.', ...ephemeral });
+  await interaction.deferReply(ephemeral);
+  await interaction.editReply(await panel(interaction.guildId));
+}
+
+async function handlePanelButton(interaction) {
+  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Réservé aux admins.', flags: MessageFlags.Ephemeral });
+  const action = interaction.customId.slice(3);
+  const guildId = interaction.guildId;
+  if (action === 'scores') return require('./suivi').handleSlash(interaction);
+  if (action === 'dodge') return showDodgeMenu(interaction);
+  await interaction.deferUpdate();
+  if (action === 'cancel') {
+    return interaction.editReply({
+      content: '⚠️ Annuler le tournoi ? Le bracket et les résultats seront effacés.',
+      components: [new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('tj:cancelok').setLabel('Oui, annuler').setStyle(ButtonStyle.Danger),
+        new ButtonBuilder().setCustomId('tj:back').setLabel('Retour').setStyle(ButtonStyle.Secondary)
+      )]
+    });
+  }
+  let note = '';
+  const st = await getState(guildId);
+  if (action === 'cancelok' && st && ACTIVE.includes(st.status)) {
+    const del = await state.sb.from('tournament_matches').delete().eq('guild_id', guildId);
+    if (del.error) throw del.error;
+    await setState(guildId, { status: 'done' });
+    note = '✅ Tournoi annulé.\n';
+  }
+  if (action === 'open') {
+    const { data: cfg, error } = await state.sb.from('prescup_config').select('*').eq('guild_id', guildId).maybeSingle();
+    if (error) throw error;
+    if (!cfg) throw new Error('Fais d\'abord /setup tournament.');
+    // Heure prévue si elle est à moins d'une heure, sinon départ dans une heure.
+    const next = nextBrusselsStart(cfg.start_hour, new Date());
+    const start = next.getTime() - Date.now() <= CHECKIN_BEFORE_MS ? next : new Date(Date.now() + CHECKIN_BEFORE_MS);
+    note = (await prepare(cfg, start)) ? `✅ Check-in ouvert, départ <t:${unix(start)}:t>.\n` : '❌ Impossible d\'ouvrir le check-in.\n';
+  }
+  if (action === 'launch' && st?.status === 'checkin') {
+    const ok = await closeCheckin(interaction.guild, st);
+    if (ok) await startTournament(interaction.guild, await getState(guildId));
+    note = ok ? '✅ Tournoi lancé.\n' : `❌ Moins de ${MIN_TEAMS} équipes présentes : tournoi annulé.\n`;
+  }
+  await interaction.editReply(await panel(guildId, note));
 }
 
 // ─── Testflow ───────────────────────────────────────────────────────────────
@@ -1236,6 +1220,11 @@ function attach({ client, supabase, log, warn, errorLog, onFinal }) {
     handleMatchButton(interaction).catch((err) => reportFailure(interaction, 'match button:', err));
   });
 
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isButton() || !interaction.customId.startsWith('tj:')) return;
+    handlePanelButton(interaction).catch((err) => reportFailure(interaction, 'tournoi:', err));
+  });
+
   const timer = setInterval(() => { tick().catch((err) => state.errorLog('Tournament tick:', err?.message || err)); }, TICK_MS);
   if (timer.unref) timer.unref();
   state.log('[Tournament] Planificateur démarré.');
@@ -1243,29 +1232,10 @@ function attach({ client, supabase, log, warn, errorLog, onFinal }) {
 
 const slashCommands = [
   {
-    name: 'suivi',
-    description: 'Suit le bracket et corrige un gagnant ou un score',
+    name: 'tournoi',
+    description: 'Gère le tournoi : check-in, lancement, scores, annulation',
     dm_permission: false,
     default_member_permissions: String(PermissionsBitField.Flags.ManageGuild)
-  },
-  {
-    name: 'start',
-    description: 'Lance le tournoi',
-    dm_permission: false,
-    default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
-    options: [
-      { name: 'bracket', description: 'Tire et annonce le bracket des équipes validées', type: ApplicationCommandOptionType.Subcommand }
-    ]
-  },
-  {
-    name: 'report',
-    description: 'Enregistre un résultat du tournoi',
-    dm_permission: false,
-    default_member_permissions: String(PermissionsBitField.Flags.ManageGuild),
-    options: [
-      { name: 'dodge', description: 'Déclare une équipe forfait (elle est éliminée, son adversaire passe)', type: ApplicationCommandOptionType.Subcommand },
-      { name: 'score', description: 'Enregistre le résultat d\'un match', type: ApplicationCommandOptionType.Subcommand }
-    ]
   }
 ];
 
@@ -1291,9 +1261,8 @@ module.exports = {
   live,
   slashCommands,
   attach,
-  handleStartSlash,
-  autoDraw,
-  handleReportSlash: handleReportSlashAny,
+  handleTournoiSlash,
+  prepare,
   showDodgeMenu,
   showScoreMenu,
   testScope,
