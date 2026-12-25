@@ -239,6 +239,7 @@ async function handleSetupSlash(interaction) {
       if (!res.ok) throw new Error(`téléchargement de l'image impossible (HTTP ${res.status}).`);
       imageBase64 = Buffer.from(await res.arrayBuffer()).toString('base64');
     }
+    const results = interaction.options.getChannel('results');
     const row = {
       guild_id: interaction.guildId,
       channel_id: interaction.channelId,
@@ -250,6 +251,8 @@ async function handleSetupSlash(interaction) {
     // Sans nouvelle image, on garde celle déjà enregistrée (colonne non envoyée).
     if (imageBase64) row.image_base64 = imageBase64;
     if (edition !== null) row.edition = edition;
+    // Sans choix, on garde le salon de résultats déjà enregistré.
+    if (results) row.results_channel_id = results.id;
     const { error } = await state.sb.from('prescup_config').upsert(
       row,
       { onConflict: 'guild_id' }
@@ -308,6 +311,13 @@ const slashCommands = [
             required: true,
             min_value: 0,
             max_value: 23
+          },
+          {
+            name: 'results',
+            description: 'Salon où publier l\'annonce du vainqueur',
+            type: ApplicationCommandOptionType.Channel,
+            channel_types: [0, 5], // texte ou annonces
+            required: false
           },
           {
             name: 'image',

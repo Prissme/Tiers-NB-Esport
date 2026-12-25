@@ -273,6 +273,7 @@ async function prepare(cfg, start) {
   return true;
 }
 
+const CHECKIN_EMOJI = '<:icon_quest:1584856936871108631>';
 const CHECKIN_EMOJI_KEY = 'icon_quest:1584856936871108631';
 const CHECKIN_EMOJI_ID = '1584856936871108631';
 
@@ -652,6 +653,8 @@ async function resultsMessage(guild, st, winner, loser) {
   if (regChannel) lines.push('', `**Registrations Opened${nextName ? ` for ${nextName}` : ''}** <#${regChannel}>`);
 
   return {
+    pingIds: pings.map((r) => r.id),
+    resultsChannelId: cfg?.results_channel_id ?? null,
     nextEdition,
     fullName,
     content: lines.join('\n').slice(0, 2000),
@@ -660,10 +663,10 @@ async function resultsMessage(guild, st, winner, loser) {
   };
 }
 
-// Vrai tournoi : rien n'est publié, l'annonce part en message privé à l'admin qui a saisi la finale
-// (texte brut à copier + image). En test (channelOverride) : publication dans le salon du test.
+// Vrai tournoi : publication dans le salon des résultats (/setup tournament results). Sans salon réglé,
+// ou si l'envoi échoue, message privé à l'admin (texte à copier). En test : salon du test.
 async function announceResults(guild, st, winner, loser, { channelOverride = null, admin = null, interaction = null } = {}) {
-  const { nextEdition, fullName, content, reactions } = await resultsMessage(guild, st, winner, loser);
+  const { nextEdition, fullName, content, reactions, pingIds, resultsChannelId } = await resultsMessage(guild, st, winner, loser);
   const allowedMentions = { parse: [] }; // aucune notification
   const image = await announcementImage(guild.id);
   const files = image.files.length ? image.files : image.imageRef ? [{ attachment: image.imageRef, name: 'prisscup.png' }] : [];
@@ -673,12 +676,26 @@ async function announceResults(guild, st, winner, loser, { channelOverride = nul
     return send(payload);
   });
 
-  if (channelOverride) {
-    const msg = await withImage((p) => channelOverride.send(p), { content, allowedMentions });
+  const publish = async (channel, mentions) => {
+    const msg = await withImage((p) => channel.send(p), { content, allowedMentions: mentions });
     for (const emoji of reactions) {
       await msg.react(emoji).catch((err) => state.warn('Résultats : réaction impossible:', err?.message || err));
     }
-  } else {
+  };
+  let published = false;
+  if (channelOverride) {
+    await publish(channelOverride, allowedMentions);
+    published = true;
+  } else if (resultsChannelId && !isTestState(st)) {
+    try {
+      // Seuls les rôles prévus sont notifiés, jamais ceux glissés dans un nom d'équipe.
+      await publish(await state.client.channels.fetch(resultsChannelId), { parse: [], roles: pingIds });
+      published = true;
+    } catch (err) {
+      state.warn('Résultats : publication impossible:', err?.message || err);
+    }
+  }
+  if (!published) {
     const intro = `📋 Annonce ${fullName} : rien n'a été publié. Vérifie le nom, puis copie le texte ci-dessous.`;
     const block = `\`\`\`\n${content}\n\`\`\``;
     const fits = block.length <= 2000;
@@ -737,7 +754,8 @@ async function recordResult(guild, st, match, winnerSide, { score = null, forfei
     const admin = sim ? sim.tester : byAdmin ? interaction.user : await adminUser(guild);
     await announceResults(guild, st, winner, loser, { channelOverride, admin, interaction: byAdmin ? interaction : null })
       .catch((err) => state.errorLog('Annonce des résultats:', err?.message || err));
-    if (!channelOverride && admin) {
+    // Serveur de test : pas d'aperçu des points, rien de faux ne doit pouvoir être appliqué.
+    if (!channelOverride && admin && !sandbox.isSandbox(st.guild_id)) {
       await (sim ? sim.onFinal : state.onFinal)?.(guild, st, admin).catch((err) => state.errorLog('Aperçu des points:', err?.message || err));
     }
     return;

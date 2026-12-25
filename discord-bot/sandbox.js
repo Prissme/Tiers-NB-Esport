@@ -31,23 +31,102 @@ function panel() {
 
 const check = ({ data, error }) => { if (error) throw error; return data; };
 
-// « !test » : configure tout le serveur de test dans le salon courant et affiche les boutons.
+// « !test #résultats » : configure le serveur de test et joue un tournoi complet tout seul.
+let running = false;
 async function setup(message) {
   if (!message.member?.permissions.has('ManageGuild')) return;
-  const guildId = message.guild.id;
-  const imageUrl = message.attachments?.first()?.url ?? '';
-  check(await state.sb.from('registration_channels').delete().eq('guild_id', guildId));
-  check(await state.sb.from('registration_channels').upsert(
-    { channel_id: message.channel.id, guild_id: guildId, image_url: imageUrl, created_by: message.author.id },
-    { onConflict: 'channel_id' }
-  ));
-  // require ici : registration.js n'a pas à charger ce module
-  require('./registration').activate(message.channel.id, imageUrl);
-  check(await state.sb.from('prescup_config').upsert(
-    { guild_id: guildId, channel_id: message.channel.id, start_hour: 20, setup_at: new Date().toISOString(), last_announced_start: null, last_maps_start: null },
-    { onConflict: 'guild_id' }
-  ));
-  await message.channel.send(panel());
+  if (running) { await message.channel.send('⏳ Un test est déjà en cours.'); return; }
+  running = true;
+  try {
+    await autoTest(message);
+  } finally {
+    running = false;
+  }
+}
+
+async function autoTest(message) {
+  const { guild, channel } = message;
+  const guildId = guild.id;
+  // require ici : ces modules chargent déjà sandbox.js
+  const tournament = require('./tournament');
+  const prescup = require('./prescup');
+  const { live } = tournament;
+  const readCfg = async () => check(await state.sb.from('prescup_config').select('*').eq('guild_id', guildId).maybeSingle());
+  const startedAt = Date.now();
+  const warnings = [];
+  let step = 'configuration';
+  try {
+    const results = message.mentions?.channels?.first()?.id ?? (await readCfg())?.results_channel_id;
+    if (!results) throw new Error('indique le salon des résultats une première fois : `!test #résultats`.');
+    check(await state.sb.from('registration_channels').delete().eq('guild_id', guildId));
+    check(await state.sb.from('registration_channels').upsert(
+      { channel_id: channel.id, guild_id: guildId, image_url: message.attachments?.first()?.url ?? '', created_by: message.author.id },
+      { onConflict: 'channel_id' }
+    ));
+    check(await state.sb.from('prescup_config').upsert(
+      { guild_id: guildId, channel_id: channel.id, results_channel_id: results, start_hour: 20, setup_at: new Date().toISOString(), last_announced_start: null, last_maps_start: null },
+      { onConflict: 'guild_id' }
+    ));
+    await reset(guild);
+    await channel.send('🧪 Test automatique en cours…');
+
+    step = 'inscriptions';
+    // 11 robots dont un absent au check-in : 10 équipes jouent, donc des BYE.
+    check(await state.sb.from('registration_entries').insert(Array.from({ length: 11 }, (_, i) => {
+      const n = String(i + 1).padStart(2, '0');
+      return {
+        message_id: `9000000000000000${n}`, channel_id: channel.id, author_id: '100000000000000000',
+        team_name: `Bot ${n}`, team_key: `bot ${n}`,
+        player_ids: [1, 2, 3].map((p) => `1000000000000${n}00${p}`), sub_ids: [], status: 'validated', reason: null
+      };
+    })));
+
+    const cfg = await readCfg();
+    const start = prescup.nextBrusselsStart(cfg.start_hour, new Date());
+    step = 'annonce';
+    await prescup.announce(cfg, start);
+    step = 'maps';
+    await prescup.postMaps(cfg);
+    step = 'check-in';
+    if (!(await tournament.prepare(cfg, start))) throw new Error('le check-in ne s\'est pas ouvert.');
+    step = 'tirage';
+    if (!(await live.closeCheckin(guild, await live.getState(guildId)))) throw new Error('pas assez d\'équipes.');
+    if (!(await live.getState(guildId)).chat_channel_id) warnings.push('salon de chat non créé (permission « Gérer les salons » ?)');
+    step = 'lancement des matchs';
+    await live.startTournament(guild, await live.getState(guildId));
+
+    step = 'résultats';
+    for (let played = 0; played < 20; played++) {
+      const open = (await live.getMatches(guildId)).filter((m) => m.status !== 'done' && m.a_key && m.b_key);
+      if (!open.length) break;
+      const missed = open.find((m) => !m.pinged);
+      if (missed) throw new Error(`match ${missed.a_name} vs ${missed.b_name} jamais envoyé.`);
+      // Petite finale avant la finale
+      const match = open.sort((a, b) => (b.round === 5) - (a.round === 5) || a.round - b.round)[0];
+      await live.recordResult(guild, await live.getState(guildId), match, 'a', { score: match.round === 4 ? '3-1' : '2-0' });
+    }
+    if ((await live.getState(guildId)).status !== 'done') throw new Error('le tournoi n\'est pas allé jusqu\'au bout.');
+
+    step = 'annonce du vainqueur';
+    const target = await message.client.channels.fetch(results);
+    const recent = await target.messages.fetch({ limit: 20 });
+    const found = [...recent.values()].some((m) => m.author?.id === message.client.user.id && m.createdTimestamp >= startedAt - 5000 && m.content.includes('RESULTS'));
+    if (!found) throw new Error(`rien n'est arrivé dans <#${results}> (permissions du bot ?).`);
+
+    await channel.send(warnings.length ? `⚠️ Tournoi terminé, avec : ${warnings.join(', ')}.` : '✅ Tout est passé.');
+  } catch (err) {
+    state.errorLog('!test:', err);
+    await channel.send(`❌ Échec à l'étape « ${step} » : ${err?.message || err}`);
+  }
+
+  // Nettoyage (les messages restent, pour pouvoir les relire)
+  try {
+    const st = await live.getState(guildId);
+    if (st?.chat_channel_id) await (await message.client.channels.fetch(st.chat_channel_id)).delete();
+    await reset(guild);
+  } catch (err) {
+    state.errorLog('!test (nettoyage):', err);
+  }
 }
 
 // Ajoute l'équipe du testeur si aucune vraie équipe n'est inscrite.
