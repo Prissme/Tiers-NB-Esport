@@ -899,6 +899,7 @@ async function handleMatchButton(interaction) {
   const { data: match, error } = await state.sb.from('tournament_matches').select('*').eq('id', matchId).single();
   if (error) throw error;
   if (match.status === 'done') return interaction.reply({ content: 'This match is already over.', ...ephemeral });
+  if (!match.a_key || !match.b_key) return interaction.reply({ content: 'This match was changed by an admin.', ...ephemeral });
 
   // Côté (« a » / « b ») de la personne qui clique, d'après les membres validés des deux équipes.
   const members = await membersFor(interaction.guild, [match.a_key, match.b_key].filter(Boolean));
@@ -1009,6 +1010,91 @@ async function tick() {
   }
 }
 
+// ─── « bracket » dans le chat du tournoi ────────────────────────────────────
+
+const bracketCooldown = new Map();
+async function handleBracketWord(message) {
+  if (!message.guildId || message.author?.bot || message.content?.trim().toLowerCase() !== 'bracket') return;
+  const st = await getState(message.guildId);
+  if (!st || message.channelId !== (st.chat_channel_id || st.channel_id)) return;
+  if (Date.now() - (bracketCooldown.get(message.channelId) || 0) < 20000) return; // anti-spam
+  if (!(await getMatches(message.guildId)).length) return;
+  bracketCooldown.set(message.channelId, Date.now());
+  await postBracket(message.guild, st);
+}
+
+// ─── Ajouter une équipe après le tirage (à la place d'un BYE) ───────────────
+
+// Équipes inscrites qui ne sont pas dans le bracket (dont celles sans check-in).
+async function addableTeams(guildId) {
+  const channelId = await registrationChannelId(guildId);
+  const { data, error } = await state.sb.from('registration_entries').select('*')
+    .eq('channel_id', channelId).order('created_at', { ascending: true });
+  if (error) throw error;
+  const taken = new Set((await getMatches(guildId)).flatMap((m) => [m.a_key, m.b_key]));
+  const byKey = new Map(data
+    .filter((e) => ['validated', 'waitlist'].includes(e.status) || e.reason === 'no check-in')
+    .map((e) => [e.team_key, e]));
+  return [...byKey.values()].filter((e) => !taken.has(e.team_key)).reverse();
+}
+
+// Meilleure place libre : un BYE dont le match suivant n'est pas encore envoyé, sinon pas encore joué.
+function freeSlot(matches) {
+  if (!matches.length) return null;
+  const first = Math.min(...matches.map((m) => m.round));
+  return matches
+    .filter((m) => m.round === first && m.status === 'done' && m.a_key && !m.b_key)
+    .map((bye) => ({ bye, next: matches.find((n) => n.round === first + 1 && n.idx === Math.floor(bye.idx / 2)) }))
+    .filter((x) => x.next && x.next.status !== 'done')
+    .sort((x, y) => Number(x.next.pinged) - Number(y.next.pinged) || x.bye.idx - y.bye.idx)[0] ?? null;
+}
+
+async function addTeam(guild, st, entry) {
+  const slot = freeSlot(await getMatches(st.guild_id));
+  if (!slot) return null;
+  const side = slot.bye.idx % 2 === 0 ? 'a' : 'b';
+  const run = async (query) => { const { error } = await query; if (error) throw error; };
+  // Le rôle d'abord, pour que le match tague l'équipe.
+  await run(state.sb.from('registration_entries').update({ status: 'validated', reason: null }).eq('message_id', entry.message_id));
+  await onTeamValidated(guild, state.sb, entry).catch((err) => state.warn('Ajout: rôle non créé:', err?.message || err));
+  await run(state.sb.from('tournament_matches').update({ [`${side}_key`]: null, [`${side}_name`]: null, pinged: false }).eq('id', slot.next.id));
+  await run(state.sb.from('tournament_matches')
+    .update({ b_key: entry.team_key, b_name: entry.team_name, winner_key: null, status: 'pending', pinged: false }).eq('id', slot.bye.id));
+  await startTournament(guild, await getState(st.guild_id));
+  return slot;
+}
+
+async function showAddMenu(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const teams = await addableTeams(interaction.guildId);
+  if (!freeSlot(await getMatches(interaction.guildId))) return interaction.editReply('❌ Plus de place libre dans le bracket.');
+  if (!teams.length) return interaction.editReply('❌ Aucune équipe inscrite hors du bracket : fais-la s\'inscrire d\'abord.');
+  const menu = new StringSelectMenuBuilder().setCustomId('tj:addpick').setPlaceholder('Équipe à ajouter')
+    .addOptions(teams.slice(0, 25).map((e) => new StringSelectMenuOptionBuilder().setLabel(e.team_name.slice(0, 100)).setValue(String(e.message_id))));
+  return interaction.editReply({ components: [new ActionRowBuilder().addComponents(menu)] });
+}
+
+// Choix de l'équipe, puis confirmation si un match déjà envoyé doit être annulé.
+async function handleAddChoice(interaction, messageId, confirmed = false) {
+  if (!isAdmin(interaction)) return interaction.reply({ content: '❌ Réservé aux admins.', flags: MessageFlags.Ephemeral });
+  await interaction.deferUpdate();
+  const st = await getState(interaction.guildId);
+  const reply = (content, components = []) => interaction.editReply({ content, components, allowedMentions: { parse: [] } });
+  if (!st || !['closed', 'live'].includes(st.status)) return reply('❌ Pas de bracket en cours.');
+  const entry = (await addableTeams(st.guild_id)).find((e) => String(e.message_id) === messageId);
+  if (!entry) return reply('❌ Cette équipe est déjà dans le bracket ou son inscription a disparu.');
+  const slot = freeSlot(await getMatches(st.guild_id));
+  if (!slot) return reply('❌ Plus de place libre dans le bracket.');
+  if (slot.next.pinged && !confirmed) {
+    const { a_name: a, b_name: b } = slot.next;
+    return reply(`⚠️ Le match **${a} vs ${b}** a déjà été envoyé. Confirme seulement s'il n'a pas commencé : il sera annulé.`, [
+      new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`tj:addok:${messageId}`).setLabel('Pas commencé, ajouter').setStyle(ButtonStyle.Danger))
+    ]);
+  }
+  const done = await addTeam(interaction.guild, st, entry);
+  return reply(done ? `✅ **${entry.team_name}** jouera contre **${done.bye.a_name}**.` : '❌ Plus de place libre dans le bracket.');
+}
+
 // ─── /tournoi : panneau admin ───────────────────────────────────────────────
 
 const ACTIVE = ['checkin', 'closed', 'live'];
@@ -1027,6 +1113,8 @@ async function panel(guildId, note = '') {
       button('scores', 'Scores', ButtonStyle.Primary, !st),
       button('dodge', 'Exclure une équipe', ButtonStyle.Secondary, st?.status !== 'live'),
       button('cancel', 'Annuler', ButtonStyle.Danger, !active)
+    ), new ActionRowBuilder().addComponents(
+      button('add', 'Ajouter une équipe', ButtonStyle.Secondary, !['closed', 'live'].includes(st?.status))
     )]
   };
 }
@@ -1044,6 +1132,8 @@ async function handlePanelButton(interaction) {
   const guildId = interaction.guildId;
   if (action === 'scores') return require('./suivi').handleSlash(interaction);
   if (action === 'dodge') return showDodgeMenu(interaction);
+  if (action === 'add') return showAddMenu(interaction);
+  if (action.startsWith('addok:')) return handleAddChoice(interaction, action.slice(6), true);
   await interaction.deferUpdate();
   if (action === 'cancel') {
     return interaction.editReply({
@@ -1110,7 +1200,17 @@ function demoMatches(guildId) {
 function chatWelcomeEmbed() {
   return new EmbedBuilder()
     .setTitle('ARE YOU READY?')
-    .setDescription('<:info:1584843422102065162> Starting soon!')
+    .setDescription([
+      '<:info:1584843422102065162> Starting soon!',
+      '',
+      '**How to play**',
+      '1. Find your match embed (pinned here).',
+      '2. Send a room code to your opponents.',
+      '3. Play your match.',
+      '4. Click the winner on your match embed and pick the score. The other team then confirms in the message that appears.',
+      '',
+      '-# Type `bracket` in this chat to see the bracket.'
+    ].join('\n'))
     .setColor(0xe74c3c);
 }
 
@@ -1241,6 +1341,14 @@ function attach({ client, supabase, log, warn, errorLog, onFinal }) {
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isButton() || !interaction.customId.startsWith('tj:')) return;
     handlePanelButton(interaction).catch((err) => reportFailure(interaction, 'tournoi:', err));
+  });
+
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isStringSelectMenu() || interaction.customId !== 'tj:addpick') return;
+    handleAddChoice(interaction, interaction.values[0]).catch((err) => reportFailure(interaction, 'tournoi ajout:', err));
+  });
+  client.on(Events.MessageCreate, (message) => {
+    handleBracketWord(message).catch((err) => state.errorLog('bracket:', err?.message || err));
   });
 
   const timer = setInterval(() => { tick().catch((err) => state.errorLog('Tournament tick:', err?.message || err)); }, TICK_MS);
