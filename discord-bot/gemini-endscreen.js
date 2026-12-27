@@ -76,25 +76,33 @@ mets null si tu ne peux pas la lire.`;
 const BRAWLER_HINT = `\nbrawler et bannedBrawler doivent être un de ces noms, ou "Inconnu" si le portrait ne permet pas de trancher :
 ${require('./draft').ALL.join(', ')}.`;
 
-async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL) {
+async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL, { maps } = {}) {
   if (!GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY manquante dans les variables d\'environnement.');
   }
 
   const base64Image = imageBuffer.toString('base64');
 
+  // Avec une liste de maps, le modèle indique aussi à laquelle correspond le nom lu (même traduit)
+  const mapHint = maps?.length
+    ? `\nmapMatch : l'entrée de cette liste qui correspond à la map affichée (le jeu peut l'afficher traduite), ou "none" : ${maps.join(', ')}.`
+    : '';
+  const schema = maps?.length
+    ? { ...RESPONSE_SCHEMA, properties: { ...RESPONSE_SCHEMA.properties, mapMatch: { type: 'string', enum: [...maps, 'none'] } }, required: [...RESPONSE_SCHEMA.required, 'mapMatch'] }
+    : RESPONSE_SCHEMA;
+
   const body = {
     contents: [
       {
         parts: [
-          { text: PROMPT + BRAWLER_HINT },
+          { text: PROMPT + BRAWLER_HINT + mapHint },
           { inline_data: { mime_type: mimeType, data: base64Image } }
         ]
       }
     ],
     generationConfig: {
       responseMimeType: 'application/json',
-      responseSchema: RESPONSE_SCHEMA,
+      responseSchema: schema,
       temperature: 0,
       // petits chiffres et portraits : lecture en haute résolution
       mediaResolution: 'MEDIA_RESOLUTION_HIGH'

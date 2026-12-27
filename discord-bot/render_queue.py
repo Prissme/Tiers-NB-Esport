@@ -317,7 +317,7 @@ def match_scene(data):
             fg.alpha_composite(c, (x0 + i * step, GRID_Y))
     d.polygon([(W / 2, 496), (W / 2 + 30, 530), (W / 2, 564), (W / 2 - 30, 530)], fill=NAVY, outline=GOLD, width=3)
     d.text((W / 2, 530), 'VS', font=serif(28), fill=PALE, anchor='mm')
-    spaced(d, W / 2, 704, 'VOTE THE RESULT WITH THE BUTTONS', serif(27), PALE, 4, stroke_width=3, stroke_fill=NAVY)
+    spaced(d, W / 2, 704, 'SEND THE END SCREEN IN THE MATCH THREAD', serif(27), PALE, 4, stroke_width=3, stroke_fill=NAVY)
     flourish(d, W / 2, 34, PALE)
     flourish(d, W / 2, 738, PALE)
     return fg, head, mask

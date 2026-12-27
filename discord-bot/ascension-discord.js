@@ -4,6 +4,45 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, MessageFlags, ComponentType } = require('discord.js');
 const { RULES, pickCaptains, PICK_ORDER } = require('./ascension');
 
+// Confirmation de présence : 6 joueurs, 1 minute. Renvoie ceux qui n'ont pas répondu.
+async function runReadyCheck(channel, players) {
+  const ready = new Set();
+  const deadline = Math.floor((Date.now() + RULES.readyMs) / 1000);
+  const mentions = players.map((p) => `<@${p.discordId}>`).join(' ');
+  const view = (status) => ({
+    content: [
+      '**Ascension To Heaven: match found**',
+      mentions,
+      status || `Confirm you're here <t:${deadline}:R>. No answer = match cancelled and ${RULES.honorNoShow} Honor.`,
+      players.map((p) => `${ready.has(p.discordId) ? '✅' : '⏳'} ${p.displayName}`).join('\n')
+    ].join('\n'),
+    components: status ? [] : [new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('ascready').setLabel("I'm ready").setStyle(ButtonStyle.Success))]
+  });
+
+  const message = await channel.send(view());
+  await new Promise((resolve) => {
+    const collector = message.createMessageComponentCollector({ componentType: ComponentType.Button, time: RULES.readyMs });
+    collector.on('collect', async (i) => {
+      if (!players.some((p) => p.discordId === i.user.id)) {
+        await i.reply({ content: "You're not in this match.", flags: MessageFlags.Ephemeral }).catch(() => null);
+        return;
+      }
+      ready.add(i.user.id);
+      await i.update(view()).catch(() => null);
+      if (ready.size === players.length) collector.stop('all');
+    });
+    collector.on('end', resolve);
+  });
+
+  const missing = players.filter((p) => !ready.has(p.discordId));
+  const status = missing.length
+    ? `❌ Match cancelled. Did not confirm: ${missing.map((p) => p.displayName).join(', ')} (${RULES.honorNoShow} Honor).`
+    : '✅ Everyone is ready.';
+  await message.edit(view(status)).catch(() => null);
+  return { missing, confirmed: players.filter((p) => ready.has(p.discordId)) };
+}
+
 // Draft 1-2-1 dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
 async function runDraft(channel, players) {
   const { best, first, pool } = pickCaptains(players);
@@ -106,4 +145,4 @@ async function handleCrown(interaction, supabase, onHonorChange) {
   return true;
 }
 
-module.exports = { runDraft, crownPrompt, handleCrown };
+module.exports = { runReadyCheck, runDraft, crownPrompt, handleCrown };

@@ -441,6 +441,10 @@ const queueEntries = new Map();
 const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard } = require('./queue-card');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
+const { verifyScreen } = require('./match-result');
+const { serializeMatch, reviveMatch } = require('./match-persistence');
+const { createHash } = require('crypto');
+const { MAP_POOL } = require('./maps');
 const athRegister = require('./ath-register');
 const draftingPlayers = new Set(); // joueurs en cours de draft
 const activeMatches = new Map();
@@ -1258,9 +1262,8 @@ async function buildParticipantsForPLQueue(participantsIds = []) {
 }
 
 async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
-  const queue = getPLQueueByIndex(guild.id, queueIndex);
-
-  while (queue.length >= MATCH_SIZE) {
+  while (getPLQueueByIndex(guild.id, queueIndex).length >= MATCH_SIZE) {
+    const queue = getPLQueueByIndex(guild.id, queueIndex);
     const participantsIds = queue.splice(0, MATCH_SIZE);
     const participants = await buildParticipantsForPLQueue(participantsIds);
 
@@ -1277,6 +1280,11 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
     try {
       participantsIds.forEach((id) => draftingPlayers.add(id));
       const draftChannel = matchChannel || plQueueChannel;
+      const check = await ascensionUi.runReadyCheck(draftChannel, participants);
+      if (check.missing.length) {
+        await handleNoShow(guild.id, queue, check);
+        continue;
+      }
       const teams = await ascensionUi.runDraft(draftChannel, participants);
       const state = await startMatch(participants, draftChannel, true, teams);
       await removePlayersFromRuntimePlQueue(guild.id, participantsIds);
@@ -1293,7 +1301,8 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
             matchId: state.matchId,
             threadId: state.threadId,
             lobbyRoleId: state.lobbyRoleId,
-            channelId: state.channelId
+            channelId: state.channelId,
+            state: serializeMatch(state)
           },
           is_pl: true,
           status: 'pending',
@@ -1315,6 +1324,39 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
       participantsIds.forEach((id) => draftingPlayers.delete(id));
     }
   }
+}
+
+// Absents : retirés de la file et pénalisés. Présents : ils gardent leur place en tête.
+async function handleNoShow(guildId, queue, { missing, confirmed }) {
+  await removePlayersFromRuntimePlQueue(guildId, missing.map((p) => p.discordId));
+  // removePlayersFromRuntimePlQueue remplace le tableau en cache : on repart du tableau courant
+  getPLQueue(guildId).unshift(...confirmed.map((p) => p.discordId));
+
+  for (const player of missing) {
+    const honor = Math.max(0, player.honor + ascension.RULES.honorNoShow);
+    const { error } = await supabase.from('players').update({ honor }).eq('id', player.playerId);
+    if (error) warn(`Unable to apply no-show penalty to ${player.discordId}:`, error.message);
+    performanceStores.playerStore.invalidatePlayer(player.discordId);
+  }
+  await sendOrUpdateQueueMessage(guild, plQueueChannel);
+}
+
+// Sauvegarde votes et capture d'un match en cours (sans jamais rouvrir un match terminé)
+async function persistMatch(state) {
+  if (!state?.isPl || state.resolved) return;
+  const record = await getRuntimeMatchRecord(state.messageId);
+  if (!record) return;
+  const players = { ...record.players, screenHash: state.screenHash || null, state: serializeMatch(state) };
+  const { error } = await supabase
+    .from('runtime_active_matches')
+    .update({ players })
+    .eq('message_id', state.messageId)
+    .eq('status', 'pending');
+  if (error) {
+    warn('Unable to persist match state:', error.message);
+    return;
+  }
+  runtimeActiveMatchesCache.set(state.messageId, { ...record, players });
 }
 
 async function processPLQueue() {
@@ -1358,6 +1400,12 @@ async function restorePLState() {
     const remaining = timeoutAt ? timeoutAt - Date.now() : null;
 
     if (matchInfo.is_pl) {
+      const saved = matchInfo.players?.state;
+      if (saved) {
+        const state = reviveMatch(saved);
+        state.screenHash = matchInfo.players.screenHash || null;
+        activeMatches.set(state.matchId, state);
+      }
       if (remaining != null && remaining > 0) {
         schedulePLTimeout(matchInfo.message_id, remaining);
       } else if (matchInfo.is_pl) {
@@ -4808,8 +4856,6 @@ function buildMatchEmbed(state, resultSummary = null) {
   } else {
     if (votes) {
       const voteLines = [
-        localizeText({ fr: '🔵 Victoire Bleue : {count}', en: '🔵 Blue victory: {count}' }, { count: votes.blue.size }),
-        localizeText({ fr: '🔴 Victoire Rouge : {count}', en: '🔴 Red victory: {count}' }, { count: votes.red.size }),
         localizeText({ fr: '⚪ Match annulé : {count}', en: '⚪ Match cancelled: {count}' }, {
           count: votes.cancel.size
         })
@@ -4820,8 +4866,8 @@ function buildMatchEmbed(state, resultSummary = null) {
     embed.setFooter({
       text: localizeText(
         {
-          fr: 'Votez pour le résultat avec les boutons ci-dessous. ({count} votes nécessaires)',
-          en: 'Vote for the result using the buttons below. ({count} votes required)'
+          fr: 'Envoyez la capture de fin de partie (avec les stats) dans le fil du match. Annulation : {count} votes.',
+          en: 'Send the end screen (with stats) in the match thread to set the winner. Cancel needs {count} votes.'
         },
         { count: votesRequired }
       )
@@ -4878,18 +4924,6 @@ async function sendRankUpNotification(player, oldRating, newRating) {
 
 function buildResultButtons(disabled = false) {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('match:blue')
-      .setLabel(localizeText({ fr: 'Victoire Bleue', en: 'Blue victory' }))
-      .setEmoji('🔵')
-      .setStyle(ButtonStyle.Success)
-      .setDisabled(disabled),
-    new ButtonBuilder()
-      .setCustomId('match:red')
-      .setLabel(localizeText({ fr: 'Victoire Rouge', en: 'Red victory' }))
-      .setEmoji('🔴')
-      .setStyle(ButtonStyle.Danger)
-      .setDisabled(disabled),
     new ButtonBuilder()
       .setCustomId('match:dodge')
       .setLabel(localizeText({ fr: 'Vote dodge', en: 'Vote dodge' }))
@@ -8992,6 +9026,10 @@ async function createMatchThread(channel, matchId, lobbyRole, participantIds) {
     await addMembersToThread(thread, participantIds);
 
     await thread.send({
+      content: 'When the game is over, post the end screen with stats here: it sets the winner.'
+    });
+
+    await thread.send({
       content: lobbyRole
         ? localizeText(
             {
@@ -9321,9 +9359,8 @@ function computePlRatings(state, outcome) {
       const oldAp = normalizeRating(player.soloElo);
       const honor = player.honor ?? ascension.RULES.honorStart;
 
-      // Honneur : +1 pour avoir joué, -10 si faux vote confirmé par un admin
-      const falseVote = state.adminValidated && state.votes?.[outcome === 'blue' ? 'red' : 'blue']?.has(player.discordId);
-      const honorDelta = falseVote ? ascension.RULES.honorFalseVote : ascension.RULES.honorPlayed;
+      // Honneur : +1 pour avoir joué
+      const honorDelta = ascension.RULES.honorPlayed;
 
       const wanted = Math.max(0, oldAp + ascension.apDelta(oldAp, mu, won));
       const { ap, gate } = ascension.applyGate(oldAp, wanted, honor + honorDelta);
@@ -9784,7 +9821,8 @@ async function handleInteraction(interaction) {
                 '`!lb` / `!leaderboard` — Ascension To Heaven leaderboard',
                 '`!profile [@player]` — View a player profile',
                 '`!ranks` — View ranks',
-                '`!maps` — View maps'
+                '`!maps` — View maps',
+                'After a match, post the end screen with stats in the match thread'
               ].join('\n')
             )
         ]
@@ -9989,66 +10027,6 @@ async function handleInteraction(interaction) {
       return;
     }
 
-    if (prefix === 'endscreen') {
-      const subaction = action; // 'confirm' | 'reject'
-      const matchId = requestId;
-      const matchState = activeMatches.get(Number(matchId)) || activeMatches.get(matchId);
-      const pendingResult = pendingEndscreenResults.get(Number(matchId)) || pendingEndscreenResults.get(matchId);
-
-      if (!hasPLAdminAccess(interaction)) {
-        await interaction.reply({ content: 'Only Ascension To Heaven admins can confirm this.', flags: MessageFlags.Ephemeral });
-        return;
-      }
-
-      if (!matchState || !pendingResult) {
-        await interaction.update({ content: 'This analysis has expired or the match is gone.', embeds: [], components: [] });
-        return;
-      }
-
-      if (subaction === 'reject') {
-        pendingEndscreenResults.delete(matchState.matchId);
-        await interaction.update({ content: '❌ Discarded. Vote or enter the result manually.', embeds: [], components: [] });
-        return;
-      }
-
-      if (subaction === 'confirm') {
-        await interaction.deferUpdate();
-        pendingEndscreenResults.delete(matchState.matchId);
-
-        try {
-          // 1) Elo bonus/malus via le pipeline existant (même logique que le vote).
-          const outcome = pendingResult.winningTeam === 'blue' ? 'blue' : pendingResult.winningTeam === 'red' ? 'red' : 'cancel';
-          matchState.adminValidated = true;
-          const summary = await applyMatchOutcome(matchState, outcome, interaction.user.id);
-
-          if (summary) {
-            matchState.resolved = true;
-            activeMatches.delete(matchState.matchId);
-            await handlePLMatchResolved(matchState.messageId);
-          }
-
-          // 2) TODO: pousser chaque joueur dans performance_rating_computations
-          // (même payload que /api/admin/performance-rating : kills, deaths,
-          // brawler, comp, victory, degats, soin, starPlayer) pour calculer
-          // sa note. Ça nécessite de mapper pendingResult.players à tes
-          // discordId (via playerStore) et d'appeler ta logique de rating
-          // (soit en dupliquant le calcul côté bot, soit en exposant un
-          // endpoint interne que le bot peut appeler avec une clé de service).
-
-          await interaction.editReply({
-            content: `✅ Result applied${summary ? ` — ${summary.text}` : ''}.\n⚠️ Per-player ratings not yet wired up (see TODO in code).`,
-            embeds: [],
-            components: []
-          });
-        } catch (err) {
-          errorLog('Failed to apply endscreen result:', err);
-          await interaction.editReply({ content: `❌ Error while applying the result: ${err.message}`, embeds: [], components: [] });
-        }
-        return;
-      }
-    }
-
-
     if (prefix === 'matchcancel') {
       await interaction.update({
         content: localizeText({ fr: 'Validation annulée. Ton vote normal reste enregistré.', en: 'Validation cancelled. Your normal vote is still recorded.' }),
@@ -10203,11 +10181,11 @@ async function handleInteraction(interaction) {
         return;
       }
 
-      if (!['blue', 'red', 'cancel'].includes(outcome)) {
+      if (outcome !== 'cancel') {
         await interaction.reply({
           content: localizeText({
-            fr: 'Option de vote invalide.',
-            en: 'Invalid vote option.'
+            fr: 'Le vote du vainqueur est supprimé : envoie la capture de fin de partie dans le fil du match.',
+            en: 'Winner voting is gone: send the end screenshot in the match thread.'
           }),
           flags: MessageFlags.Ephemeral
         });
@@ -10271,6 +10249,7 @@ async function handleInteraction(interaction) {
       }
 
       votes[outcome].add(interaction.user.id);
+      await persistMatch(matchState);
 
       const voteChangeNote =
         previousOutcome && previousOutcome !== outcome
@@ -10478,6 +10457,7 @@ async function handleInteraction(interaction) {
 
     voterSet.add(interaction.user.id);
     matchState.dodgeVotes.set(targetId, voterSet);
+    await persistMatch(matchState);
 
     const voteCount = voterSet.size;
     const player = findPlayerInTeams(matchState.teams, targetId);
@@ -10505,6 +10485,7 @@ async function handleInteraction(interaction) {
       try {
         const result = await applyDodgePenalty(player);
         matchState.penalizedDodges.add(targetId);
+        await persistMatch(matchState);
 
         if (result.success) {
           penaltyMessage = localizeText(
@@ -11348,6 +11329,15 @@ async function handleMessage(message) {
     return;
   }
 
+  // Une image postée dans le fil d'un match est traitée comme la capture de fin
+  if (message.attachments.size) {
+    const match = findScreenshotMatch(message);
+    if (match) {
+      await handleScreenshot(message, match);
+      return;
+    }
+  }
+
   if (!content.startsWith('!')) {
     return;
   }
@@ -11480,7 +11470,10 @@ async function handleMessage(message) {
         await handleMetaCommand(message, args);
         break;
       case 'endscreen':
-        await handleEndscreenCommand(message);
+        await message.reply({ content: 'Post the screenshot in your match thread.', allowedMentions: { repliedUser: false } });
+        break;
+      case 'forceresult':
+        await handleForceResult(message, args);
         break;
       case 'aide':
       case 'help':
@@ -11500,88 +11493,92 @@ async function handleMessage(message) {
   }
 }
 
-async function handleEndscreenCommand(message) {
-  const matchState = [...activeMatches.values()].find(
-    (state) => state.channelId === message.channel.id || state.threadId === message.channel.id
-  );
+// Le match dont le fil reçoit ce message (salon du match si le fil n'a pas pu être créé)
+function findScreenshotMatch(message) {
+  return [...activeMatches.values()].find((state) => state.isPl && (state.threadId
+    ? state.threadId === message.channel.id
+    : state.channelId === message.channel.id && state.participants.has(message.author.id)));
+}
 
-  if (!matchState) {
-    await message.reply({
-      content: 'No active match found in this channel/thread.',
-      allowedMentions: { repliedUser: false }
-    });
-    return;
-  }
+const screenReadings = new Set();
 
-  const attachment = message.attachments.first();
-  if (!attachment || !attachment.contentType?.startsWith('image/')) {
-    await message.reply({
-      content: 'Attach the end-of-game screenshot with this command.',
-      allowedMentions: { repliedUser: false }
-    });
-    return;
-  }
+// La capture décide du vainqueur : 6 pseudos, bonne map, bonnes équipes
+async function handleScreenshot(message, state) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  if (!state.participants.has(message.author.id) && !hasPLAdminAccess(message)) return;
 
-  const thinking = await message.reply({ content: '🔎 Analyzing screenshot...' });
+  const image = message.attachments.find((a) => a.contentType?.startsWith('image/'));
+  if (!image) return reply('Attach the end-of-game screenshot.');
+  if (image.size > 8 * 1024 * 1024) return reply('❌ Send an image under 8 MB.');
+  if (screenReadings.has(state.matchId)) return reply('⏳ A screenshot is already being checked.');
+  screenReadings.add(state.matchId);
 
+  let thinking = null;
   try {
-    const res = await fetch(attachment.url);
-    const imageBuffer = Buffer.from(await res.arrayBuffer());
-    const result = await analyzeEndScreen(imageBuffer, attachment.contentType);
+    thinking = await reply('🔎 Checking the screenshot...');
+    const res = await fetch(image.url);
+    const buffer = Buffer.from(await res.arrayBuffer());
 
-    if (!result.isEndScreen || result.confidence === 'low') {
-      await thinking.edit({
-        content: '❌ Could not read this screenshot reliably. Please enter the result manually or send a clearer screenshot.'
+    // La même image ne peut pas valider deux matchs
+    const hash = createHash('sha256').update(buffer).digest('hex');
+    const { data: used, error: usedError } = await supabase
+      .from('runtime_active_matches').select('message_id')
+      .eq('players->>screenHash', hash).neq('message_id', state.messageId).limit(1);
+    if (usedError) throw new Error(usedError.message);
+    if (used?.length) return await thinking.edit('❌ This screenshot was already used for another match.');
+
+    const screen = await analyzeEndScreen(buffer, image.contentType, undefined, { maps: MAP_POOL.map((m) => m.map) });
+    const profiles = await performanceStores.playerStore.getPlayersByDiscordIds([...state.participants], { forceRefresh: true });
+    const gameNames = new Map([...state.participants].map((id) => [id, profiles.get(id)?.game_name]));
+    const { winner, problems } = verifyScreen(screen, state.teams, gameNames, state.primaryMap?.map);
+    if (!winner) {
+      return await thinking.edit({
+        content: `❌ Screenshot refused:\n${problems.map((p) => `• ${p}`).join('\n')}\nSend another one, or ask the staff.`,
+        allowedMentions: { parse: [] }
       });
-      return;
     }
 
-    const lines = result.players.map(
-      (p) =>
-        `${p.team === 'blue' ? '🔵' : '🔴'} **${p.playerName}** (${p.brawler}) — ${p.kills}/${p.deaths} K/D` +
-        `, ${p.damage ?? '?'} dmg, ${p.damageTaken ?? '?'} taken, ${p.healing ?? '?'} heal${p.starPlayer ? ' ⭐' : ''}`
-    );
-
-    const reviewEmbed = new EmbedBuilder()
-      .setTitle('📸 Screenshot analysis — please confirm')
-      .setDescription(
-        [
-          `**Winner:** ${result.winningTeam === 'blue' ? '🔵 Blue' : result.winningTeam === 'red' ? '🔴 Red' : 'Unknown'}`,
-          `**Confidence:** ${result.confidence}`,
-          '',
-          ...lines
-        ].join('\n')
-      )
-      .setColor(0xf1c40f)
-      .setFooter({ text: 'This has NOT been applied yet. Confirm to apply AP + ratings.' });
-
-    await thinking.edit({
-      content: null,
-      embeds: [reviewEmbed],
-      components: [
-        new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId(`endscreen:confirm:${matchState.matchId}`)
-            .setLabel('✅ Confirm & apply')
-            .setStyle(ButtonStyle.Success),
-          new ButtonBuilder()
-            .setCustomId(`endscreen:reject:${matchState.matchId}`)
-            .setLabel('❌ Discard')
-            .setStyle(ButtonStyle.Secondary)
-        )
-      ]
-    });
-
-    // On garde le résultat brut en mémoire, associé au matchId, le temps
-    // que le staff confirme via le bouton (pas de write DB avant confirmation).
-    pendingEndscreenResults.set(matchState.matchId, result);
+    state.screenHash = hash;
+    await persistMatch(state);
+    await thinking.edit(`✅ Screenshot verified: ${winner === 'blue' ? '🔵 Blue' : '🔴 Red'} wins.`);
+    await resolveFromScreen(state, winner, message.author.id, reply);
   } catch (err) {
-    errorLog('Failed to analyze end screen:', err);
-    await thinking.edit({ content: `❌ Error while analyzing the screenshot: ${err.message}` });
+    errorLog('Screenshot check failed:', err?.message || err);
+    const text = '❌ The check failed, send the screenshot again in a minute.';
+    await (thinking ? thinking.edit(text) : reply(text)).catch(() => null);
+  } finally {
+    screenReadings.delete(state.matchId);
   }
 }
 
-const pendingEndscreenResults = new Map();
+// Applique un résultat une seule fois (le timeout partage le même verrou)
+async function resolveFromScreen(state, winner, userId, reply) {
+  if (activeMatches.get(state.matchId) !== state || state.resolved || matchResolutionLocks.has(state.messageId)) {
+    await reply('This match is already closed or being validated.').catch(() => null);
+    return;
+  }
+  matchResolutionLocks.add(state.messageId);
+  try {
+    const summary = await finalizeMatchOutcome(state, winner, userId, client);
+    if (summary) await sendLogMessage([`✅ Match #${state.matchId} finished`, summary.text].join('\n'));
+  } finally {
+    matchResolutionLocks.delete(state.messageId);
+  }
+}
+
+// Secours quand la capture est refusée : admin qui n'a PAS joué le match
+async function handleForceResult(message, args) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  if (!hasPLAdminAccess(message)) return;
+  const winner = args.at(-1)?.toLowerCase();
+  const state = args.length > 1
+    ? activeMatches.get(Number(args[0]))
+    : [...activeMatches.values()].find((s) => s.threadId === message.channel.id);
+  if (!state || !['blue', 'red'].includes(winner)) return reply('Usage: `!forceresult [matchId] blue|red`');
+  if (state.participants.has(message.author.id)) return reply('❌ You played this match: ask another admin.');
+  await reply(`✅ Match #${state.matchId}: ${winner} win forced.`);
+  await resolveFromScreen(state, winner, message.author.id, reply);
+}
 
 async function startUnifiedBot() {
   if (botStarted) {
