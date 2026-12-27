@@ -6125,7 +6125,7 @@ async function handleRanksCommand(message) {
     );
 
     return new EmbedBuilder()
-      .setTitle(localizeText({ fr: 'Progression AP — Verdoyant', en: 'AP progression — Verdoyant' }))
+      .setTitle(localizeText({ fr: 'Rangs Ascension To Heaven', en: 'Ascension To Heaven ranks' }))
       .setDescription(goalLine)
       .addFields(
         {
