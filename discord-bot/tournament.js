@@ -289,8 +289,8 @@ async function openCheckin(guild, st) {
   const role = await findTournamentPingRole(guild);
   // Le check-in se ferme 55 min après son ouverture (réel comme test).
   const openedAt = new Date();
-  // Réel : le check-in ferme à l'heure du tournoi.
-  const closeAt = test ? new Date(openedAt.getTime() + CHECKIN_OPEN_MS) : new Date(st.start_at);
+  // Réel : le check-in ferme 5 min avant le tournoi.
+  const closeAt = test ? new Date(openedAt.getTime() + CHECKIN_OPEN_MS) : new Date(new Date(st.start_at).getTime() - CHECKIN_CLOSE_BEFORE_MS);
   const embed = checkinEmbed(closeAt);
   const image = await announcementImage(guild.id);
   if (image.imageRef) embed.setImage(image.imageRef);
@@ -517,6 +517,22 @@ async function sendMatchLaunch(channel, guild, match, members, test = false, siz
   );
   const msg = await channel.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
   await msg.pin().catch((err) => state.warn('Matchup non épinglé:', err?.message || err));
+  if (test) return;
+  // Copie en MP à chaque membre ; la version du salon reste si les MP sont fermés.
+  for (const id of new Set([...members.values()].flat())) {
+    await sendDm(id, { embeds: [embed], components: [row] });
+  }
+}
+
+async function sendDm(userId, payload) {
+  try {
+    const user = await state.client.users.fetch(userId);
+    await user.send(payload);
+    return true;
+  } catch (err) {
+    state.warn(`MP impossible (${userId}):`, err?.message || err);
+    return false;
+  }
 }
 
 async function markPinged(match) {
@@ -901,8 +917,10 @@ async function handleMatchButton(interaction) {
   if (match.status === 'done') return interaction.reply({ content: 'This match is already over.', ...ephemeral });
   if (!match.a_key || !match.b_key) return interaction.reply({ content: 'This match was changed by an admin.', ...ephemeral });
 
+  // En MP il n'y a pas de serveur sur l'interaction.
+  const guild = interaction.guild ?? await state.client.guilds.fetch(match.guild_id);
   // Côté (« a » / « b ») de la personne qui clique, d'après les membres validés des deux équipes.
-  const members = await membersFor(interaction.guild, [match.a_key, match.b_key].filter(Boolean));
+  const members = await membersFor(guild, [match.a_key, match.b_key].filter(Boolean));
   const mySide = ['a', 'b'].find((s) => (members.get(match[`${s}_key`]) || []).includes(interaction.user.id));
   if (mySide && String(match[`${mySide}_key`]).startsWith('sim-')) admin = Boolean(state.sim?.adminMatches.has(matchId));
   if (!admin && !mySide) return interaction.reply({ content: '❌ Only the two teams of this match can report it.', ...ephemeral });
@@ -924,7 +942,7 @@ async function handleMatchButton(interaction) {
   const record = async () => {
     const st = await getState(match.guild_id);
     if (!st) throw new Error('No tournament in progress.');
-    await recordResult(interaction.guild, st, match, side, { score, interaction });
+    await recordResult(guild, st, match, side, { score, interaction });
   };
 
   if (action === 'score') {
@@ -936,7 +954,21 @@ async function handleMatchButton(interaction) {
     }
     const otherSide = mySide === 'a' ? 'b' : 'a';
     const opponents = members.get(match[`${otherSide}_key`]) || [];
-    await postReport(interaction.channel, match, side, score, mySide, opponents);
+    if (interaction.guild) {
+      await postReport(interaction.channel, match, side, score, mySide, opponents);
+    } else {
+      let delivered = false;
+      for (const id of opponents) {
+        const user = await state.client.users.fetch(id).catch(() => null);
+        if (user) await postReport(user, match, side, score, mySide, [id]).then(() => { delivered = true; })
+          .catch((err) => state.warn('Confirmation en MP impossible:', err?.message || err));
+      }
+      // Personne joignable en MP : la demande part dans le salon du tournoi.
+      if (!delivered) {
+        const st = await getState(match.guild_id);
+        await postReport(await tournamentChannel(guild, st), match, side, score, mySide, opponents);
+      }
+    }
     await state.sim?.onReport(match, side, score);
     return interaction.editReply({ content: '⏳ Sent. Waiting for the other team to confirm.', components: [] });
   }
@@ -953,8 +985,8 @@ async function handleMatchButton(interaction) {
     const loser = match[`${side === 'a' ? 'b' : 'a'}_name`];
     await interaction.editReply({ content: '', embeds: [resultEmbed('⚠️ Result disputed', 0xe74c3c, winnerName, score, loser, 'An admin will decide.')], components: [], allowedMentions: { parse: [] } });
     if (String(match.a_key).startsWith('sim-')) state.sim?.adminMatches.add(matchId);
-    const owner = String(match.a_key).startsWith('sim-') ? interaction.user : await adminUser(interaction.guild);
-    await owner?.send(`⚠️ Score contesté : **${match.a_name}** vs **${match.b_name}**. Tranche avec les boutons du match.\n${interaction.message.url}`)
+    const owner = String(match.a_key).startsWith('sim-') ? interaction.user : await adminUser(guild);
+    await owner?.send(`⚠️ Score contesté : **${match.a_name}** vs **${match.b_name}**. ${interaction.guild ? `Tranche avec les boutons du match.\n${interaction.message.url}` : 'Tranche avec /tournoi → Scores.'}`)
       .catch((err) => state.warn('Contestation : MP impossible:', err?.message || err));
   }
 }
@@ -995,9 +1027,10 @@ async function tick() {
           if (st.status === 'checkin' && openedAt && now >= openedAt + CHECKIN_OPEN_MS) await closeCheckin(guild, st);
           continue;
         }
-        if (st.status === 'checkin' && now >= new Date(st.start_at).getTime()) {
-          if (await closeCheckin(guild, st)) await startTournament(guild, await getState(st.guild_id));
-        } else if (st.status === 'closed' || st.status === 'live') {
+        const startsAt = new Date(st.start_at).getTime();
+        if (st.status === 'checkin' && now >= startsAt - CHECKIN_CLOSE_BEFORE_MS) {
+          await closeCheckin(guild, st); // tirage ; les matchs partent à l'heure
+        } else if ((st.status === 'closed' && now >= startsAt) || st.status === 'live') {
           // Reprise : lance les matchs prêts qui n'ont pas été envoyés (plantage, erreur Discord).
           await startTournament(guild, st);
         }
@@ -1060,7 +1093,8 @@ async function addTeam(guild, st, entry) {
   await run(state.sb.from('tournament_matches').update({ [`${side}_key`]: null, [`${side}_name`]: null, pinged: false }).eq('id', slot.next.id));
   await run(state.sb.from('tournament_matches')
     .update({ b_key: entry.team_key, b_name: entry.team_name, winner_key: null, status: 'pending', pinged: false }).eq('id', slot.bye.id));
-  await startTournament(guild, await getState(st.guild_id));
+  // Avant l'heure du tournoi, le match partira avec les autres.
+  if (st.status === 'live') await startTournament(guild, await getState(st.guild_id));
   return slot;
 }
 
@@ -1158,7 +1192,7 @@ async function handlePanelButton(interaction) {
     if (!cfg) throw new Error('Fais d\'abord /setup tournament.');
     // Heure prévue si elle est à moins d'une heure, sinon départ dans une heure.
     const next = nextBrusselsStart(cfg.start_hour, new Date());
-    const start = next.getTime() - Date.now() <= CHECKIN_BEFORE_MS ? next : new Date(Date.now() + CHECKIN_BEFORE_MS);
+    const start = next.getTime() - Date.now() <= CHECKIN_BEFORE_MS && next.getTime() - Date.now() > 2 * CHECKIN_CLOSE_BEFORE_MS ? next : new Date(Date.now() + CHECKIN_BEFORE_MS);
     note = (await prepare(cfg, start)) ? `✅ Check-in ouvert, départ <t:${unix(start)}:t>.\n` : '❌ Impossible d\'ouvrir le check-in.\n';
   }
   if (action === 'launch' && st?.status === 'checkin') {
@@ -1204,7 +1238,7 @@ function chatWelcomeEmbed() {
       '<:info:1584843422102065162> Starting soon!',
       '',
       '**How to play**',
-      '1. Find your match embed (pinned here).',
+      '1. Find your match embed (in your DMs, also pinned here).',
       '2. Send a room code to your opponents.',
       '3. Play your match.',
       '4. Click the winner on your match embed and pick the score. The other team then confirms in the message that appears.',
