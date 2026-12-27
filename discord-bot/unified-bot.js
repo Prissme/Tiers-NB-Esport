@@ -142,7 +142,8 @@ const {
   formatEloRankEmoji,
   getNextEloRank,
   getEloMajorRankLevel,
-  getRankRoleKeyByRating
+  getRankRoleKeyByRating,
+  setHeavenCutoff
 } = require('./utils/ranking');
 const { createLogger } = require('./utils/logger');
 const { isMissingShieldColumnError, pickRandomMaps } = require('./utils/maps');
@@ -437,6 +438,9 @@ const QUEUE_CONFIGS = [{ maxEloDifference: null }];
 const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
+const ascension = require('./ascension');
+const ascensionUi = require('./ascension-discord');
+const draftingPlayers = new Set(); // joueurs en cours de draft
 const activeMatches = new Map();
 const pendingRoomForms = new Map();
 const customRooms = new Map();
@@ -881,7 +885,7 @@ async function sendOrUpdateQueueMessage(guildContext, channel) {
   ].join('\n');
 
   const embed = new EmbedBuilder()
-    .setTitle('Power League')
+    .setTitle('Ascension To Heaven')
     .setDescription(descriptionFr)
     .setColor(0x3498db)
     .setTimestamp(new Date());
@@ -969,9 +973,9 @@ function buildRankGapErrorEmbed() {
 function buildMissingPLRoleEmbed() {
   return new EmbedBuilder()
     .setColor(0xef4444)
-    .setTitle('Rôle PL requis')
+    .setTitle('Rôle Ascension To Heaven requis')
     .setDescription(
-      `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en PL.\nPrends ton rôle PL dans <#${PL_ROLE_CHANNEL_ID}>.`
+      `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en Ascension To Heaven.\nPrends ton rôle Ascension To Heaven dans <#${PL_ROLE_CHANNEL_ID}>.`
     );
 }
 
@@ -985,11 +989,11 @@ async function addWhiteCheckmarkReaction(message) {
 
 function buildPLJoinReplyContent(joinResult) {
   if (joinResult.blockedByMissingPLRole) {
-    return `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en PL. Le bot te bloque tant que tu ne l'as pas. Prends ton rôle PL dans <#${PL_ROLE_CHANNEL_ID}>.`;
+    return `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en Ascension To Heaven. Le bot te bloque tant que tu ne l'as pas. Prends ton rôle Ascension To Heaven dans <#${PL_ROLE_CHANNEL_ID}>.`;
   }
 
   if (joinResult.blockedByDodgeLock) {
-    return `Tu as 4 votes dodge: -30 Elo et verrouillage 1h. Réessaie dans ${formatDurationMinutes(joinResult.lockRemainingMs)}. (4 dodge votes: -30 Elo and 1h lock. Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.)`;
+    return `Tu as 4 votes dodge: -20 AP et verrouillage 1h. Réessaie dans ${formatDurationMinutes(joinResult.lockRemainingMs)}. (4 dodge votes: -20 AP and 1h lock. Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.)`;
   }
 
   if (joinResult.blockedByPendingMatch) {
@@ -1011,14 +1015,14 @@ function buildPLJoinReplyContent(joinResult) {
   if (joinResult.added) {
     return joinResult.queueIndex === 2
       ? '✅ Tu as rejoint la file 2. (You joined queue 2.)'
-      : '✅ Tu as rejoint la file PL. (You joined the PL queue.)';
+      : '✅ Tu as rejoint la file Ascension To Heaven. (You joined the Ascension To Heaven queue.)';
   }
 
-  return 'Tu es déjà dans une file PL. (You are already in a PL queue.)';
+  return 'Tu es déjà dans une file Ascension To Heaven. (You are already in an Ascension To Heaven queue.)';
 }
 
 async function addPlayerToPLQueue(userId, guildContext, options = {}) {
-  const queueIndex = options.queueIndex === 2 ? 2 : 1;
+  const queueIndex = 1; // une seule file
   // Verrou par JOUEUR (pas par file) : un joueur ne peut avoir qu'une seule
   // tentative de join en cours, quelle que soit la file visée. Avant, le lock
   // incluait "q1"/"q2" dans sa clé, donc un `!join` et un `!join 2` presque
@@ -1057,7 +1061,7 @@ async function addPlayerToPLQueue(userId, guildContext, options = {}) {
       return { added: false, blockedByPendingMatch: true, queueIndex };
     }
 
-    if (isInPLQueue(guildContext.id, userId)) {
+    if (isInPLQueue(guildContext.id, userId) || draftingPlayers.has(userId)) {
       return { added: false, reason: 'already', queueIndex };
     }
 
@@ -1067,43 +1071,13 @@ async function addPlayerToPLQueue(userId, guildContext, options = {}) {
       return { added: false, blockedByMissingPLRole: true, queueIndex };
     }
 
-    if (queueIndex === 1) {
-      const queueIds = getPLQueue(guildContext.id);
-      if (queueIds.length) {
-        const allIds = [...queueIds, userId];
-        const levels = await Promise.all(allIds.map((id) => getMajorRankLevelForUserInGuild(guildContext, id)));
-        const minLevel = Math.min(...levels);
-        const maxLevel = Math.max(...levels);
-
-        if (maxLevel - minLevel > MAX_MATCHMAKING_MAJOR_RANK_GAP) {
-          const fallbackResult = await addPlayerToPLQueue(userId, guildContext, {
-            queueIndex: 2,
-            _internalFallback: true
-          });
-          return {
-            ...fallbackResult,
-            fallbackToQueue2: Boolean(fallbackResult.added),
-            blockedByRankGap: !fallbackResult.added
-          };
-        }
-      }
-
-      const result = await addToRuntimePlQueue(guildContext.id, userId);
-      try {
-        await sendOrUpdateQueueMessage(guildContext, plQueueChannel);
-      } catch (err) {
-        errorLog('Unable to refresh PL queue embed after join (queue 1):', err?.message || err);
-      }
-      return { ...result, queueIndex: 1 };
-    }
-
-    const result = addToSecondaryPlQueue(guildContext.id, userId);
+    const result = await addToRuntimePlQueue(guildContext.id, userId);
     try {
       await sendOrUpdateQueueMessage(guildContext, plQueueChannel);
     } catch (err) {
-      errorLog('Unable to refresh PL queue embed after join (queue 2):', err?.message || err);
+      errorLog('Unable to refresh PL queue embed after join:', err?.message || err);
     }
-    return { ...result, queueIndex: 2 };
+    return { ...result, queueIndex: 1 };
   } finally {
     if (!isInternalFallback) {
       plQueueJoinLocks.delete(lockKey);
@@ -1192,7 +1166,7 @@ async function handlePLMatchTimeout(messageId) {
         embeds: [
           new EmbedBuilder()
             .setColor(0xf59e0b)
-            .setTitle('⏰ Match PL annulé')
+            .setTitle('⏰ Match Ascension To Heaven annulé')
             .setDescription(
               '1 heure écoulée sans résultat : les joueurs ont été retirés du match.\n\n1 hour passed without a result: players were removed from the match.'
             )
@@ -1221,7 +1195,7 @@ async function handlePLMatchTimeout(messageId) {
       }
     }
     await sendOrUpdateQueueMessage(guildContext || guild, plQueueChannel);
-    await processPLQueue();
+    runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
   } finally {
     matchResolutionLocks.delete(messageId);
   }
@@ -1308,11 +1282,11 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
     }
 
     try {
-      if (queueIndex === 1) {
-        await removePlayersFromRuntimePlQueue(guild.id, participantsIds);
-      }
-
-      const state = await startMatch(participants, matchChannel || plQueueChannel, true);
+      participantsIds.forEach((id) => draftingPlayers.add(id));
+      const draftChannel = matchChannel || plQueueChannel;
+      const teams = await ascensionUi.runDraft(draftChannel, participants);
+      const state = await startMatch(participants, draftChannel, true, teams);
+      await removePlayersFromRuntimePlQueue(guild.id, participantsIds);
       if (state?.messageId) {
         const timeoutAt = state.timeoutAt || new Date(Date.now() + PL_MATCH_TIMEOUT_MS).toISOString();
         const timeoutDelay = Math.max(1, new Date(timeoutAt).getTime() - Date.now());
@@ -1344,6 +1318,8 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
       }
       await sendOrUpdateQueueMessage(guild, plQueueChannel);
       break;
+    } finally {
+      participantsIds.forEach((id) => draftingPlayers.delete(id));
     }
   }
 }
@@ -1360,13 +1336,20 @@ async function processPLQueue() {
   plQueueChannel = channel;
 
   await processSinglePLQueue(1, 'primary');
-  await processSinglePLQueue(2, 'fallback');
 
   await sendOrUpdateQueueMessage(guild, plQueueChannel);
 }
 
 async function restorePLState() {
   await loadRuntimePlBans();
+  await refreshHeavenCutoff();
+
+  // Verrous de dodge encore actifs
+  const { data: locked } = await supabase
+    .from('players').select('discord_id,locked_until').gt('locked_until', new Date().toISOString());
+  for (const row of locked || []) {
+    dodgeQueueLocks.set(row.discord_id, new Date(row.locked_until).getTime());
+  }
 
   if (guild?.id) {
     await loadRuntimePlQueue(guild.id);
@@ -2941,8 +2924,8 @@ async function handleAdminSlashCommand(interaction) {
     if (!matchState.isPl) {
       await interaction.reply({
         content: localizeText({
-          fr: 'Cette commande est réservée aux matchs PL.',
-          en: 'This command is reserved for PL matches.'
+          fr: 'Cette commande est réservée aux matchs Ascension To Heaven.',
+          en: 'This command is reserved for Ascension To Heaven matches.'
         }),
         flags: MessageFlags.Ephemeral
       });
@@ -2978,8 +2961,8 @@ async function handleAdminSlashCommand(interaction) {
           content: [
             roleMention,
             localizeText({
-              fr: `⚠️ Match PL #${matchState.matchId} annulé.`,
-              en: `⚠️ PL match #${matchState.matchId} cancelled.`
+              fr: `⚠️ Match Ascension To Heaven #${matchState.matchId} annulé.`,
+              en: `⚠️ Ascension To Heaven match #${matchState.matchId} cancelled.`
             })
           ]
             .filter(Boolean)
@@ -2994,7 +2977,7 @@ async function handleAdminSlashCommand(interaction) {
       );
 
       await interaction.editReply({
-        content: localizeText({ fr: 'Match PL annulé.', en: 'PL match cancelled.' })
+        content: localizeText({ fr: 'Match Ascension To Heaven annulé.', en: 'Ascension To Heaven match cancelled.' })
       });
     } catch (err) {
       errorLog('Failed to cancel match:', err);
@@ -3018,20 +3001,20 @@ async function handleAdminSlashCommand(interaction) {
       await interaction.editReply({
         content: enable
           ? localizeText({
-              fr: '✅ Système PL réactivé : attribution automatique des rôles de rang et commandes PL rétablies.',
-              en: '✅ PL system re-enabled: automatic rank roles and PL commands are back.'
+              fr: '✅ Système Ascension To Heaven réactivé : attribution automatique des rôles de rang et commandes Ascension To Heaven rétablies.',
+              en: '✅ Ascension To Heaven system re-enabled: automatic rank roles and Ascension To Heaven commands are back.'
             })
           : localizeText({
-              fr: '⛔ Système PL désactivé : plus d’attribution automatique des rôles de rang (bronze, or, top/bottom…) et les commandes PL ne répondent plus.',
-              en: '⛔ PL system disabled: no more automatic rank roles (bronze, gold, top/bottom…) and PL commands no longer respond.'
+              fr: '⛔ Système Ascension To Heaven désactivé : plus d’attribution automatique des rôles de rang (bronze, or, top/bottom…) et les commandes Ascension To Heaven ne répondent plus.',
+              en: '⛔ Ascension To Heaven system disabled: no more automatic rank roles (bronze, gold, top/bottom…) and Ascension To Heaven commands no longer respond.'
             })
       });
     } catch (err) {
       errorLog('Failed to update PL system setting:', err);
       await interaction.editReply({
         content: localizeText({
-          fr: '❌ Impossible de mettre à jour le réglage PL.',
-          en: '❌ Could not update the PL setting.'
+          fr: '❌ Impossible de mettre à jour le réglage Ascension To Heaven.',
+          en: '❌ Could not update the Ascension To Heaven setting.'
         })
       });
     }
@@ -3154,8 +3137,8 @@ async function handleAdminSlashCommand(interaction) {
       await interaction.editReply({
         content: localizeText(
           {
-            fr: '✅ Elo réinitialisé à **{elo}** pour tous les joueurs. Rôles nettoyés pour **{count}** membres.',
-            en: '✅ Elo reset to **{elo}** for all players. Roles cleaned for **{count}** members.'
+            fr: '✅ AP réinitialisé à **{elo}** pour tous les joueurs. Rôles nettoyés pour **{count}** membres.',
+            en: '✅ AP reset to **{elo}** for all players. Roles cleaned for **{count}** members.'
           },
           { elo: DEFAULT_ELO, count: rolesUpdated }
         )
@@ -3164,8 +3147,8 @@ async function handleAdminSlashCommand(interaction) {
       errorLog('Failed to reset all Elo values:', err);
       await interaction.editReply({
         content: localizeText({
-          fr: "❌ Impossible de réinitialiser l'Elo global.",
-          en: '❌ Unable to reset global Elo.'
+          fr: "❌ Impossible de réinitialiser l'AP global.",
+          en: '❌ Unable to reset global AP.'
         })
       });
     }
@@ -3381,8 +3364,8 @@ async function handleAdminSlashCommand(interaction) {
     if (shouldAdd && hasRole) {
       await interaction.reply({
         content: localizeText({
-          fr: 'Ce joueur possède déjà le rôle joueur PL.',
-          en: 'This player already has the PL player role.'
+          fr: 'Ce joueur possède déjà le rôle joueur Ascension To Heaven.',
+          en: 'This player already has the Ascension To Heaven player role.'
         }),
         flags: MessageFlags.Ephemeral
       });
@@ -3392,8 +3375,8 @@ async function handleAdminSlashCommand(interaction) {
     if (!shouldAdd && !hasRole) {
       await interaction.reply({
         content: localizeText({
-          fr: 'Ce joueur ne possède pas le rôle joueur PL.',
-          en: 'This player does not have the PL player role.'
+          fr: 'Ce joueur ne possède pas le rôle joueur Ascension To Heaven.',
+          en: 'This player does not have the Ascension To Heaven player role.'
         }),
         flags: MessageFlags.Ephemeral
       });
@@ -3411,12 +3394,12 @@ async function handleAdminSlashCommand(interaction) {
         content: localizeText(
           shouldAdd
             ? {
-                fr: '✅ Rôle joueur PL ajouté à <@{userId}>.',
-                en: '✅ PL player role added to <@{userId}>.'
+                fr: '✅ Rôle joueur Ascension To Heaven ajouté à <@{userId}>.',
+                en: '✅ Ascension To Heaven player role added to <@{userId}>.'
               }
             : {
-                fr: '✅ Rôle joueur PL retiré à <@{userId}>.',
-                en: '✅ PL player role removed from <@{userId}>.'
+                fr: '✅ Rôle joueur Ascension To Heaven retiré à <@{userId}>.',
+                en: '✅ Ascension To Heaven player role removed from <@{userId}>.'
               },
           { userId: targetUser.id }
         ),
@@ -3426,8 +3409,8 @@ async function handleAdminSlashCommand(interaction) {
       errorLog(`Failed to ${shouldAdd ? 'add' : 'remove'} PL player role:`, err);
       await interaction.reply({
         content: localizeText({
-          fr: `❌ Impossible de ${shouldAdd ? 'donner' : 'retirer'} le rôle joueur PL.`,
-          en: `❌ Unable to ${shouldAdd ? 'grant' : 'remove'} the PL player role.`
+          fr: `❌ Impossible de ${shouldAdd ? 'donner' : 'retirer'} le rôle joueur Ascension To Heaven.`,
+          en: `❌ Unable to ${shouldAdd ? 'grant' : 'remove'} the Ascension To Heaven player role.`
         }),
         flags: MessageFlags.Ephemeral
       });
@@ -3839,8 +3822,8 @@ async function handleAdminSlashCommand(interaction) {
     errorLog('Failed to update player elo:', err);
     await interaction.reply({
       content: localizeText({
-        fr: "Erreur lors de la mise à jour de l'Elo.",
-        en: 'Error while updating Elo.'
+        fr: "Erreur lors de la mise à jour de l'AP.",
+        en: 'Error while updating AP.'
       }),
       flags: MessageFlags.Ephemeral
     });
@@ -3850,13 +3833,13 @@ async function handleAdminSlashCommand(interaction) {
   const embed = new EmbedBuilder()
     .setTitle(
       command === 'addelo'
-        ? localizeText({ fr: 'Elo ajouté', en: 'Elo added' })
-        : localizeText({ fr: 'Elo retiré', en: 'Elo removed' })
+        ? localizeText({ fr: 'AP ajouté', en: 'AP added' })
+        : localizeText({ fr: 'AP retiré', en: 'AP removed' })
     )
     .setDescription(`<@${targetUser.id}>`)
     .addFields(
-      { name: localizeText({ fr: 'Ancien Elo', en: 'Previous Elo' }), value: `${Math.round(currentElo)}`, inline: true },
-      { name: localizeText({ fr: 'Nouveau Elo', en: 'New Elo' }), value: `${Math.round(nextElo)}`, inline: true },
+      { name: localizeText({ fr: 'Ancien AP', en: 'Previous AP' }), value: `${Math.round(currentElo)}`, inline: true },
+      { name: localizeText({ fr: 'Nouveau AP', en: 'New AP' }), value: `${Math.round(nextElo)}`, inline: true },
       { name: localizeText({ fr: 'Delta', en: 'Delta' }), value: `${delta}`, inline: true }
     )
     .setColor(command === 'addelo' ? 0x2ecc71 : 0xe74c3c)
@@ -4021,6 +4004,24 @@ async function setPlSystemEnabled(enabled) {
   plRolesEnabled = enabled;
 }
 
+// Rôles des 6 rangs, retrouvés par leur nom ou créés (une seule fois même en parallèle)
+let ascensionRolesPromise = null;
+function ensureAscensionRoles(guildContext) {
+  ascensionRolesPromise ||= (async () => {
+    const roles = new Map();
+    for (const { name } of ELO_RANKS) {
+      const role = guildContext.roles.cache.find((entry) => entry.name === name)
+        || (await guildContext.roles.create({ name, reason: 'Rang Ascension To Heaven' }));
+      roles.set(name, role.id);
+    }
+    return roles;
+  })().catch((err) => {
+    ascensionRolesPromise = null;
+    throw err;
+  });
+  return ascensionRolesPromise;
+}
+
 async function syncMemberRankRole(guildContext, discordId, rating, options = {}) {
   if (!plRolesEnabled) {
     return;
@@ -4030,7 +4031,8 @@ async function syncMemberRankRole(guildContext, discordId, rating, options = {})
   }
 
   const { assignRankRole = true, removePlPlayerRole = false } = options;
-  const roleIds = Object.values(ELO_RANK_ROLE_IDS).filter(Boolean);
+  const rankRoles = await ensureAscensionRoles(guildContext);
+  const roleIds = [...rankRoles.values(), ...Object.values(ELO_RANK_ROLE_IDS)].filter(Boolean);
   const managedRoleIds = [...roleIds, ...(removePlPlayerRole ? [PL_PLAYER_ROLE_ID] : [])].filter(Boolean);
   if (!managedRoleIds.length) {
     return;
@@ -4041,7 +4043,7 @@ async function syncMemberRankRole(guildContext, discordId, rating, options = {})
     return;
   }
 
-  const targetRoleId = assignRankRole ? ELO_RANK_ROLE_IDS[getRankRoleKeyByRating(rating)] : null;
+  const targetRoleId = assignRankRole ? rankRoles.get(getRankRoleKeyByRating(rating)) : null;
   const rolesToRemove = managedRoleIds.filter((roleId) => roleId !== targetRoleId && member.roles.cache.has(roleId));
 
   if (rolesToRemove.length) {
@@ -4261,7 +4263,7 @@ async function fetchPLLeaderboard(limit = 50) {
     .limit(safeLimit);
 
   if (error) {
-    throw new Error(error.message || 'Unable to load PL leaderboard.');
+    throw new Error(error.message || 'Unable to load Ascension To Heaven leaderboard.');
   }
 
   return Array.isArray(data) ? data : [];
@@ -4607,7 +4609,7 @@ function buildDodgeSelectMenu(state) {
   const options = [...state.teams.blue, ...state.teams.red].map((player) => ({
     label: player.displayName || `<@${player.discordId}>`,
     value: player.discordId,
-    description: localizeText({ fr: '{elo} Elo', en: '{elo} Elo' }, {
+    description: localizeText({ fr: '{elo} AP', en: '{elo} AP' }, {
       elo: Math.round(normalizeRating(player.soloElo))
     })
   }));
@@ -4625,18 +4627,19 @@ async function applyDodgePenalty(targetPlayer) {
     return { success: false, reason: 'missing-profile' };
   }
 
-  const currentRating = normalizeRating(targetPlayer.soloElo);
-  const newRating = Math.max(0, currentRating - DODGE_ELO_PENALTY);
+  const newRating = Math.max(0, normalizeRating(targetPlayer.soloElo) - DODGE_ELO_PENALTY);
+  const honor = Math.max(0, (targetPlayer.honor ?? ascension.RULES.honorStart) + ascension.RULES.honorDodge);
 
   const { error } = await supabase
     .from('players')
-    .update({ solo_elo: newRating })
+    .update({ solo_elo: newRating, honor, locked_until: new Date(Date.now() + DODGE_QUEUE_LOCK_MS).toISOString() })
     .eq('id', targetPlayer.playerId);
 
   if (error) {
     throw new Error(`Unable to apply dodge penalty to ${targetPlayer.playerId}: ${error.message}`);
   }
 
+  targetPlayer.honor = honor;
   targetPlayer.soloElo = newRating;
   performanceStores.playerStore.invalidatePlayer(targetPlayer.discordId);
   const lockUntil = Date.now() + DODGE_QUEUE_LOCK_MS;
@@ -4645,8 +4648,8 @@ async function applyDodgePenalty(targetPlayer) {
   await sendLogMessage(
     localizeText(
       {
-        fr: '🚫 {name} perd {penalty} Elo ({count} votes dodge) et ne peut plus jouer pendant 1h.',
-        en: '🚫 {name} loses {penalty} Elo ({count} dodge votes) and cannot play for 1 hour.'
+        fr: '🚫 {name} perd {penalty} AP ({count} votes dodge) et ne peut plus jouer pendant 1h.',
+        en: '🚫 {name} loses {penalty} AP ({count} dodge votes) and cannot play for 1 hour.'
       },
       {
         name: targetPlayer.displayName || `<@${targetPlayer.discordId}>`,
@@ -4722,7 +4725,7 @@ function buildPrivateMatchEmbed(state) {
   const diff = Math.abs(blueAvg - redAvg);
 
   embed.addFields({
-    name: localizeText({ fr: 'Équilibre Elo', en: 'Elo balance' }),
+    name: localizeText({ fr: 'Équilibre AP', en: 'AP balance' }),
     value: [
       localizeText({ fr: 'Bleus : {value}', en: 'Blue: {value}' }, { value: Math.round(blueAvg) }),
       localizeText({ fr: 'Rouges : {value}', en: 'Red: {value}' }, { value: Math.round(redAvg) }),
@@ -4940,7 +4943,7 @@ async function ensureWorstPlayerRole(guildContext) {
     return await guildContext.roles.create({
       name: WORST_PLAYER_ROLE_NAME,
       mentionable: true,
-      reason: 'Automatic role for lowest Elo player'
+      reason: 'Automatic role for lowest AP player'
     });
   } catch (err) {
     warn('Unable to create worst player role:', err?.message || err);
@@ -4978,7 +4981,7 @@ async function syncWorstPlayerRole(guildContext) {
   if (membersWithRole) {
     for (const member of membersWithRole.values()) {
       if (member.roles.cache.has(role.id) && member.id !== lowestDiscordId) {
-        await member.roles.remove(role, 'Role reassigned to current lowest Elo player').catch(() => null);
+        await member.roles.remove(role, 'Role reassigned to current lowest AP player').catch(() => null);
       }
     }
   }
@@ -4989,7 +4992,7 @@ async function syncWorstPlayerRole(guildContext) {
   }
 
   if (!targetMember.roles.cache.has(role.id)) {
-    await targetMember.roles.add(role, 'Assigned to current lowest Elo player').catch(() => null);
+    await targetMember.roles.add(role, 'Assigned to current lowest AP player').catch(() => null);
   }
 }
 
@@ -5063,6 +5066,9 @@ function buildQueueEntry(member, playerRecord) {
     playerId: playerRecord.id,
     mmr: normalizeRating(playerRecord.mmr),
     soloElo: normalizeRating(playerRecord.solo_elo),
+    mu: typeof playerRecord.mm_mu === 'number' ? playerRecord.mm_mu : undefined,
+    sigma: typeof playerRecord.mm_sigma === 'number' ? playerRecord.mm_sigma : undefined,
+    honor: typeof playerRecord.honor === 'number' ? playerRecord.honor : ascension.RULES.honorStart,
     wins,
     losses,
     games,
@@ -5144,7 +5150,7 @@ function formatQueueStatus() {
             en: ` (max diff ${queueConfig.maxEloDifference})`
           }
         )
-      : localizeText({ fr: ' (sans limite de rang)', en: ' (no Elo limit)' });
+      : localizeText({ fr: ' (sans limite de rang)', en: ' (no AP limit)' });
 
     if (!queue.length) {
       return localizeText(
@@ -5155,7 +5161,7 @@ function formatQueueStatus() {
 
     const lines = queue.map((entry, playerIndex) => {
       const rank = playerIndex + 1;
-      return formatTemplate('{rank}. {name} ({elo} Elo)', {
+      return formatTemplate('{rank}. {name} ({elo} AP)', {
         rank,
         name: entry.displayName,
         elo: Math.round(normalizeRating(entry.soloElo))
@@ -5474,7 +5480,7 @@ async function handlePLJoinCommand(message) {
   const requestedQueue = message.content.trim().split(/\s+/)[1] === '2' ? 2 : 1;
   const joinResult = await addPlayerToPLQueue(message.author.id, message.guild, { queueIndex: requestedQueue });
   if (joinResult.added) {
-    await processPLQueue();
+    runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
   }
 
   const replyContent = buildPLJoinReplyContent(joinResult);
@@ -5505,8 +5511,8 @@ async function handlePLLeaveCommand(message) {
   const replyContent = leaveResult.removed
     ? leaveResult.queueIndex === 2
       ? 'Tu as quitté la file 2. (You left queue 2.)'
-      : 'Tu as quitté la file PL. (You left the PL queue.)'
-    : "Tu n'es pas dans la file PL. (You are not in the PL queue.)";
+      : 'Tu as quitté la file Ascension To Heaven. (You left the Ascension To Heaven queue.)'
+    : "Tu n'es pas dans la file Ascension To Heaven. (You are not in the Ascension To Heaven queue.)";
 
   try {
     await message.author.send(replyContent);
@@ -5534,7 +5540,7 @@ async function handleSimpleLobbyJoin(message) {
 
   if (lockRemainingMs > 0) {
     await message.reply({
-      content: `🚫 Tu as 4 votes dodge: -30 Elo et verrouillage 1h. Réessaie dans ${formatDurationMinutes(lockRemainingMs)}.`,
+      content: `🚫 Tu as 4 votes dodge: -20 AP et verrouillage 1h. Réessaie dans ${formatDurationMinutes(lockRemainingMs)}.`,
       allowedMentions: { repliedUser: false }
     });
     return;
@@ -5623,7 +5629,7 @@ async function handleJoinCommand(message, args) {
       const requestedQueue = args[0] === '2' ? 2 : 1;
       const joinResult = await addPlayerToPLQueue(message.author.id, message.guild, { queueIndex: requestedQueue });
       if (joinResult.added) {
-        await processPLQueue();
+        runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
       }
 
       const replyContent = buildPLJoinReplyContent(joinResult);
@@ -5757,10 +5763,10 @@ async function handleJoinCommand(message, args) {
     await message.reply({
       content: localizeText(
         {
-          fr: `❌ L'écart Elo dépasse la limite de la file ${targetQueueIndex + 1} (max ${
+          fr: `❌ L'écart AP dépasse la limite de la file ${targetQueueIndex + 1} (max ${
             targetQueueConfig.maxEloDifference
           }).`,
-          en: `❌ Elo gap exceeds queue ${targetQueueIndex + 1}'s limit (max ${
+          en: `❌ AP gap exceeds queue ${targetQueueIndex + 1}'s limit (max ${
             targetQueueConfig.maxEloDifference
           }).`
         }
@@ -5837,8 +5843,8 @@ async function handleLeaveCommand(message) {
       const replyContent = leaveResult.removed
         ? leaveResult.queueIndex === 2
           ? 'Tu as quitté la file 2. (You left queue 2.)'
-          : 'Tu as quitté la file PL. (You left the PL queue.)'
-        : "Tu n'es pas dans la file PL. (You are not in the PL queue.)";
+          : 'Tu as quitté la file Ascension To Heaven. (You left the Ascension To Heaven queue.)'
+        : "Tu n'es pas dans la file Ascension To Heaven. (You are not in the Ascension To Heaven queue.)";
 
       if (leaveResult.removed) {
         await addWhiteCheckmarkReaction(message);
@@ -5904,7 +5910,7 @@ async function handleQueueCommand(message) {
     'ℹ️ `!join 2` pour rejoindre la file fallback.'
   ].join('\n');
   const embed = new EmbedBuilder()
-    .setTitle('Power League')
+    .setTitle('Ascension To Heaven')
     .setDescription(descriptionFr)
     .setColor(0x3498db)
     .setTimestamp(new Date());
@@ -5936,8 +5942,8 @@ async function handleEloCommand(message) {
   if (!player) {
     await message.reply({
       content: localizeText({
-        fr: 'Aucun profil Elo trouvé pour ce joueur.',
-        en: 'No Elo profile found for this player.'
+        fr: 'Aucun profil AP trouvé pour ce joueur.',
+        en: 'No AP profile found for this player.'
       })
     });
     return;
@@ -5960,12 +5966,12 @@ async function handleEloCommand(message) {
   const embed = new EmbedBuilder()
     .setTitle(
       localizeText({
-        fr: 'Profil Elo — {name}',
-        en: 'Elo profile — {name}'
+        fr: 'Profil AP — {name}',
+        en: 'AP profile — {name}'
       }, { name: player.name || localizeText({ fr: `Joueur ${targetId}`, en: `Player ${targetId}` }) })
     )
     .addFields(
-      { name: 'Elo', value: `${Math.round(soloElo)}`, inline: true },
+      { name: 'AP', value: `${Math.round(soloElo)}`, inline: true },
       {
         name: localizeText({ fr: 'Rang', en: 'Rank' }),
         value: wishedRankLabel,
@@ -6001,7 +6007,7 @@ async function handleLastCommand(message) {
     await message.reply({
       content: localizeText({
         fr: 'Erreur lors de la récupération du dernier joueur.',
-        en: 'Error while fetching lowest Elo player.'
+        en: 'Error while fetching lowest AP player.'
       }),
       allowedMentions: { repliedUser: false }
     });
@@ -6023,8 +6029,8 @@ async function handleLastCommand(message) {
   await message.reply({
     content: localizeText(
       {
-        fr: '📉 Dernier joueur PL: <@{discordId}> avec **{elo} Elo**. Rôle **{roleName}** synchronisé toutes les 10 minutes.',
-        en: '📉 Lowest PL player: <@{discordId}> with **{elo} Elo**. **{roleName}** role is synced every 10 minutes.'
+        fr: '📉 Dernier joueur Ascension To Heaven: <@{discordId}> avec **{elo} AP**. Rôle **{roleName}** synchronisé toutes les 10 minutes.',
+        en: '📉 Lowest Ascension To Heaven player: <@{discordId}> with **{elo} AP**. **{roleName}** role is synced every 10 minutes.'
       },
       {
         discordId: player.discord_id,
@@ -6057,8 +6063,8 @@ async function handleRanksCommand(message) {
   if (!player) {
     await message.reply({
       content: localizeText({
-        fr: 'Aucun profil Elo trouvé pour ce joueur.',
-        en: 'No Elo profile found for this player.'
+        fr: 'Aucun profil AP trouvé pour ce joueur.',
+        en: 'No AP profile found for this player.'
       }),
       allowedMentions: { repliedUser: false }
     });
@@ -6079,12 +6085,12 @@ async function handleRanksCommand(message) {
 
       if (rank.min === -Infinity) {
         return `${marker} ${localizeText(
-          { fr: '{rank} — < 1000 Elo', en: '{rank} — < 1000 Elo' },
+          { fr: '{rank} — < 100 AP', en: '{rank} — < 100 AP' },
           { rank: rankLabel }
         )}`;
       }
 
-      return `${marker} ${localizeText({ fr: '{rank} — {min} Elo', en: '{rank} — {min} Elo' }, {
+      return `${marker} ${localizeText({ fr: '{rank} — {min} AP', en: '{rank} — {min} AP' }, {
         rank: rankLabel,
         min: rank.min
       })}`;
@@ -6093,14 +6099,14 @@ async function handleRanksCommand(message) {
   const goalLine = nextRank
     ? localizeText(
         {
-          fr: '🎯 Prochain palier : {rank} ({remaining} Elo restants)',
-          en: '🎯 Next milestone: {rank} ({remaining} Elo to go)'
+          fr: '🎯 Prochain palier : {rank} ({remaining} AP restants)',
+          en: '🎯 Next milestone: {rank} ({remaining} AP to go)'
         },
         { rank: formatEloRankLabel(nextRank), remaining }
       )
     : localizeText({
-        fr: '🏆 Tu es déjà au rang max (Verdoyant).',
-        en: '🏆 You are already at the top rank (Verdoyant).'
+        fr: '🏆 Tu es déjà au rang max (Heaven).',
+        en: '🏆 You are already at the top rank (Heaven).'
       });
 
   const PAGE_SIZE = 8;
@@ -6120,11 +6126,11 @@ async function handleRanksCommand(message) {
     );
 
     return new EmbedBuilder()
-      .setTitle(localizeText({ fr: 'Progression Elo — Verdoyant', en: 'Elo progression — Verdoyant' }))
+      .setTitle(localizeText({ fr: 'Progression AP — Verdoyant', en: 'AP progression — Verdoyant' }))
       .setDescription(goalLine)
       .addFields(
         {
-          name: localizeText({ fr: 'Ton Elo', en: 'Your Elo' }),
+          name: localizeText({ fr: 'Ton AP', en: 'Your AP' }),
           value: `**${Math.round(soloElo)}**`,
           inline: true
         },
@@ -6134,7 +6140,7 @@ async function handleRanksCommand(message) {
           inline: true
         },
         {
-          name: localizeText({ fr: 'Paliers Elo', en: 'Elo milestones' }),
+          name: localizeText({ fr: 'Paliers AP', en: 'AP milestones' }),
           value: page.join('\n') || '—'
         }
       )
@@ -6565,8 +6571,8 @@ async function handlePLLeaderboardCommand(message, args) {
     if (!players.length) {
       await message.reply({
         content: localizeText({
-          fr: 'Aucun joueur PL classé pour le moment.',
-          en: 'No PL ranked players yet.'
+          fr: 'Aucun joueur Ascension To Heaven classé pour le moment.',
+          en: 'No Ascension To Heaven ranked players yet.'
         })
       });
       return;
@@ -6584,13 +6590,13 @@ async function handlePLLeaderboardCommand(message, args) {
         const rankInfo = getEloRankByRating(player?.solo_elo);
         const rankLabel = formatEloRankLabel(rankInfo);
         const trophy = rank <= 3 ? `${TROPHY_EMOJI} ` : '';
-        const elo = Math.round(Number(player?.solo_elo || 1000));
+        const elo = Math.round(Number(player?.solo_elo || 0));
         const name = player?.name || `Player ${player?.discord_id || '?'}`;
-        return `**#${rank}** ${trophy}**${name}** • ${rankLabel} • **${elo} Elo**`;
+        return `**#${rank}** ${trophy}**${name}** • ${rankLabel} • **${elo} AP**`;
       });
 
       return new EmbedBuilder()
-        .setTitle(localizeText({ fr: `${TROPHY_EMOJI} Classement PL`, en: `${TROPHY_EMOJI} PL leaderboard` }))
+        .setTitle(localizeText({ fr: `${TROPHY_EMOJI} Classement Ascension To Heaven`, en: `${TROPHY_EMOJI} Ascension To Heaven leaderboard` }))
         .setDescription(lines.join('\n'))
         .setFooter({
           text: localizeText(
@@ -6672,8 +6678,8 @@ async function handlePLLeaderboardCommand(message, args) {
     errorLog('Failed to fetch PL leaderboard:', error);
     await message.reply({
       content: localizeText({
-        fr: 'Erreur lors de la récupération du classement PL.',
-        en: 'Failed to retrieve PL leaderboard.'
+        fr: 'Erreur lors de la récupération du classement Ascension To Heaven.',
+        en: 'Failed to retrieve Ascension To Heaven leaderboard.'
       })
     });
   }
@@ -8875,7 +8881,7 @@ async function handleHelpCommand(message) {
     ],
     components: [
       new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('help_pl').setLabel('PL Topics').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('help_pl').setLabel('Ascension To Heaven Topics').setStyle(ButtonStyle.Primary),
         new ButtonBuilder().setCustomId('help_esports').setLabel('E-Sports Topics').setStyle(ButtonStyle.Secondary)
       )
     ]
@@ -9024,10 +9030,10 @@ async function cleanupMatchResources(state) {
   }
 }
 
-async function startMatch(participants, fallbackChannel, isPl = false) {
+async function startMatch(participants, fallbackChannel, isPl = false, draftedTeams = null) {
   const mapChoices = pickRandomMaps(MAP_CHOICES_COUNT);
   const primaryMap = mapChoices[0];
-  const teams = assignRandomTeams(participants);
+  const teams = draftedTeams || ascension.autoDraft(participants);
   const bestOf = DEFAULT_MATCH_BEST_OF;
   const kFactor = getKFactorForBestOf(bestOf);
 
@@ -9280,83 +9286,55 @@ function runInBackground(taskName, task) {
     });
 }
 
-// Calcul d'Elo d'un match terminé, sans aucune écriture (aussi utilisé par « !test pl »).
-// Met à jour les objets joueurs de `state` et renvoie les lignes à enregistrer.
+// Calcul d'un match terminé : aucune écriture, aucun joueur modifié (aussi utilisé par « !test pl »)
 function computePlRatings(state, outcome) {
-  const blueAvg =
-    state.teams.blue.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
-  const redAvg =
-    state.teams.red.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
-
-  const blueScore = outcome === 'blue' ? 1 : 0;
-  const redScore = outcome === 'red' ? 1 : 0;
-  const matchBestOf = state.bestOf || DEFAULT_MATCH_BEST_OF;
-  const matchKFactor = state.kFactor || getKFactorForBestOf(matchBestOf);
-
+  const levels = ascension.rateTeams(state.teams.blue, state.teams.red, outcome);
   const updates = [];
   const changes = [];
   const shieldLogLines = [];
 
-  for (const [team, score, opponentAvg] of [[state.teams.blue, blueScore, redAvg], [state.teams.red, redScore, blueAvg]]) for (const player of team) {
-    const currentRating = normalizeRating(player.soloElo);
-    const expected = calculateExpectedScore(currentRating, opponentAvg);
-    const personalizedKFactor = getPersonalizedKFactor(player, matchKFactor, currentRating, opponentAvg);
-    let newRating = Math.max(0, Math.round(currentRating + personalizedKFactor * (score - expected)));
-    const winStreakBonus = score === 1 ? Math.min(MAX_WINSTREAK_ELO_BONUS, (player.winStreak || 0) + 1) : 0;
-    if (winStreakBonus > 0) {
-      newRating += winStreakBonus;
-    }
+  for (const side of ['blue', 'red']) {
+    state.teams[side].forEach((player, i) => {
+      const won = side === outcome;
+      const { mu, sigma } = levels[side][i];
+      const oldAp = normalizeRating(player.soloElo);
+      const honor = player.honor ?? ascension.RULES.honorStart;
 
-    const crossedThreshold = RANK_THRESHOLDS.find(
-      (threshold) => currentRating < threshold && newRating >= threshold
-    );
-    if (crossedThreshold) {
-      player.shieldActive = true;
-      player.shieldThreshold = crossedThreshold;
-      shieldLogLines.push(`🛡️ Shield activé pour ${player.displayName} au seuil ${crossedThreshold} Elo`);
-    }
+      // Honneur : +1 pour avoir joué, -10 si faux vote confirmé par un admin
+      const falseVote = state.adminValidated && state.votes?.[outcome === 'blue' ? 'red' : 'blue']?.has(player.discordId);
+      const honorDelta = falseVote ? ascension.RULES.honorFalseVote : ascension.RULES.honorPlayed;
 
-    if (player.shieldActive && newRating < player.shieldThreshold) {
-      const shieldedRating = player.shieldThreshold;
-      shieldLogLines.push(`🛡️ Shield utilisé pour ${player.displayName} : ${newRating} → ${shieldedRating}`);
-      newRating = shieldedRating;
-      player.shieldActive = false;
-      player.shieldThreshold = 0;
-    }
+      const wanted = Math.max(0, oldAp + ascension.apDelta(oldAp, mu, won));
+      const { ap, gate } = ascension.applyGate(oldAp, wanted, honor + honorDelta);
+      if (gate) shieldLogLines.push(`🔒 ${player.displayName} : ${gate.honor} d'Honneur requis pour passer ${gate.ap} AP`);
 
-    const wins = player.wins + (score === 1 ? 1 : 0);
-    const losses = player.losses + (score === 1 ? 0 : 1);
-    const games = player.games + 1;
-    const winStreak = score === 1 ? (player.winStreak || 0) + 1 : 0;
-    const loseStreak = score === 1 ? 0 : (player.loseStreak || 0) + 1;
-
-    updates.push({
-      id: player.playerId,
-      solo_elo: newRating,
-      wins,
-      losses,
-      games_played: games,
-      win_streak: winStreak,
-      lose_streak: loseStreak,
-      shield_active: player.shieldActive,
-      shield_threshold: player.shieldThreshold
+      updates.push({
+        id: player.playerId, ap, mu, sigma, honor_delta: honorDelta,
+        wins: player.wins + (won ? 1 : 0),
+        losses: player.losses + (won ? 0 : 1),
+        games_played: player.games + 1,
+        win_streak: won ? (player.winStreak || 0) + 1 : 0,
+        lose_streak: won ? 0 : (player.loseStreak || 0) + 1
+      });
+      changes.push({ player, oldRating: oldAp, newRating: ap, delta: ap - oldAp });
     });
-    changes.push({
-      player,
-      oldRating: currentRating,
-      newRating,
-      delta: newRating - currentRating
-    });
-
-    player.soloElo = newRating;
-    player.wins = wins;
-    player.losses = losses;
-    player.games = games;
-    player.winStreak = winStreak;
-    player.loseStreak = loseStreak;
   }
 
   return { updates, changes, shieldLogLines };
+}
+
+// Recalcule le seuil Heaven (AP du 5e joueur)
+async function refreshHeavenCutoff() {
+  const { data, error } = await supabase
+    .from('players').select('solo_elo').eq('active', true)
+    .gte('solo_elo', ascension.RULES.heavenMinAp)
+    .order('solo_elo', { ascending: false })
+    .limit(ascension.RULES.heavenSlots);
+  if (error) {
+    warn('Unable to refresh Heaven cutoff:', error.message);
+    return;
+  }
+  setHeavenCutoff(data?.length === ascension.RULES.heavenSlots ? data[data.length - 1].solo_elo : 0);
 }
 
 async function applyMatchOutcome(state, outcome, userId) {
@@ -9385,71 +9363,40 @@ async function applyMatchOutcome(state, outcome, userId) {
     });
 
     summary.text = localizeText({
-      fr: 'Match annulé par <@{userId}>. Aucun changement de score Elo.',
-      en: 'Match cancelled by <@{userId}>. No Elo changes applied.'
+      fr: 'Match annulé par <@{userId}>. Aucun changement de score AP.',
+      en: 'Match cancelled by <@{userId}>. No AP changes applied.'
     }, { userId });
     return summary;
   }
 
   const { updates, changes, shieldLogLines } = computePlRatings(state, outcome);
 
-  // P3 : un seul upsert groupé au lieu d'une boucle de N updates séquentiels.
-  const buildPayload = (update, includeShield) => {
-    const payload = {
-      id: update.id,
-      solo_elo: update.solo_elo,
-      wins: update.wins,
-      losses: update.losses,
-      games_played: update.games_played,
-      win_streak: update.win_streak,
-      lose_streak: update.lose_streak
-    };
-
-    if (includeShield) {
-      payload.shield_active = update.shield_active;
-      payload.shield_threshold = update.shield_threshold;
-    }
-
-    return payload;
-  };
-
-  if (updates.length) {
-    let { error: batchError } = await supabase
-      .from('players')
-      .upsert(updates.map((u) => buildPayload(u, supportsShieldColumns)), { onConflict: 'id' });
-
-    if (batchError && supportsShieldColumns && isMissingShieldColumnError(batchError.message)) {
-      supportsShieldColumns = false;
-      warn('Shield columns are missing in `players`; continuing without shield persistence.');
-
-      ({ error: batchError } = await supabase
-        .from('players')
-        .upsert(updates.map((u) => buildPayload(u, false)), { onConflict: 'id' }));
-    }
-
-    if (batchError) {
-      throw new Error(`Unable to batch-update players: ${batchError.message}`);
-    }
-
-    await Promise.all(
-      updates.map((update) =>
-        upsertSeasonStatsForPlayer(update.id, {
-          wins: update.wins,
-          losses: update.losses,
-          games_played: update.games_played,
-          solo_elo: update.solo_elo
-        })
-      )
-    );
+  // Une seule transaction : impossible de compter deux fois le même résultat
+  const { data: applied, error: applyError } = await supabase.rpc('apply_ascension_result', {
+    p_match_id: Number(state.matchId), p_winner: outcome, p_rows: updates
+  });
+  if (applyError) {
+    throw new Error(`Unable to apply result: ${applyError.message}`);
+  }
+  if (!applied) {
+    return null;
   }
 
-  performanceStores.playerStore.invalidatePlayers(changes.map((entry) => entry?.player?.discordId).filter(Boolean));
+  await Promise.all(
+    updates.map((update) =>
+      upsertSeasonStatsForPlayer(update.id, {
+        wins: update.wins, losses: update.losses, games_played: update.games_played, solo_elo: update.ap
+      }).catch((err) => warn('Unable to update season stats:', err?.message || err))
+    )
+  );
 
-  await updateMatchRecord(state.matchId, {
-    status: 'completed',
-    winner: outcome,
-    completed_at: new Date().toISOString()
-  });
+  performanceStores.playerStore.invalidatePlayers(changes.map((entry) => entry?.player?.discordId).filter(Boolean));
+  await refreshHeavenCutoff();
+
+  const crownChannel = matchChannel?.isTextBased() ? matchChannel : plQueueChannel;
+  if (crownChannel) {
+    runInBackground('Crown prompt', () => crownChannel.send(ascensionUi.crownPrompt(state.matchId)));
+  }
 
   if (shieldLogLines.length > 0) {
     runInBackground('Shield logging', () => sendLogMessage(shieldLogLines.join('\n')));
@@ -9491,6 +9438,7 @@ async function applyMatchOutcome(state, outcome, userId) {
 }
 
 async function handleInteraction(interaction) {
+  if ((interaction.isButton() || interaction.isStringSelectMenu()) && await ascensionUi.handleCrown(interaction, supabase)) return;
   if (interaction.isButton() && Object.values(TOP100_BUTTON_IDS).includes(interaction.customId)) {
     await handleTop100Button(interaction);
     return;
@@ -9801,16 +9749,16 @@ async function handleInteraction(interaction) {
         flags: MessageFlags.Ephemeral,
         embeds: [
           new EmbedBuilder()
-            .setTitle('PL Topics')
+            .setTitle('Ascension To Heaven Topics')
             .setColor(0x2563eb)
             .setDescription(
               [
-                '`!join` — Join the PL queue',
+                '`!join` — Join the Ascension To Heaven queue',
                 '`!join 2` — Join queue 2 (fallback)',
-                '`!leave` — Leave the PL queue',
+                '`!leave` — Leave the Ascension To Heaven queue',
                 '`!queue` / `!file` — View queue status',
-                '`!lb` / `!leaderboard` — PL leaderboard',
-                '`!elo` — View your Elo',
+                '`!lb` / `!leaderboard` — Ascension To Heaven leaderboard',
+                '`!elo` — View your AP',
                 '`!ranks` — View ranks',
                 '`!maps` — View maps'
               ].join('\n')
@@ -9891,7 +9839,7 @@ async function handleInteraction(interaction) {
 
       const joinResult = await addPlayerToPLQueue(interaction.user.id, interaction.guild, { queueIndex: 1 });
       if (joinResult.added) {
-        await processPLQueue();
+        runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
       }
 
       if (joinResult.blockedByRankGap) {
@@ -9925,7 +9873,7 @@ async function handleInteraction(interaction) {
       const leaveResult = await removePlayerFromPLQueue(interaction.user.id, interaction.guild);
       if (!leaveResult.removed) {
         await interaction.reply({
-          content: 'Tu n\'es pas dans la file PL. (You are not in the PL queue.)',
+          content: 'Tu n\'es pas dans la file Ascension To Heaven. (You are not in the Ascension To Heaven queue.)',
           flags: MessageFlags.Ephemeral
         });
         return;
@@ -9934,7 +9882,7 @@ async function handleInteraction(interaction) {
       await interaction.reply({
         content: leaveResult.queueIndex === 2
           ? 'Tu as quitté la file 2. (You left queue 2.)'
-          : 'Tu as quitté la file PL. (You left the PL queue.)',
+          : 'Tu as quitté la file Ascension To Heaven. (You left the Ascension To Heaven queue.)',
         flags: MessageFlags.Ephemeral
       });
       return;
@@ -10024,7 +9972,7 @@ async function handleInteraction(interaction) {
       const pendingResult = pendingEndscreenResults.get(Number(matchId)) || pendingEndscreenResults.get(matchId);
 
       if (!hasPLAdminAccess(interaction)) {
-        await interaction.reply({ content: 'Only PL admins can confirm this.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: 'Only Ascension To Heaven admins can confirm this.', flags: MessageFlags.Ephemeral });
         return;
       }
 
@@ -10046,6 +9994,7 @@ async function handleInteraction(interaction) {
         try {
           // 1) Elo bonus/malus via le pipeline existant (même logique que le vote).
           const outcome = pendingResult.winningTeam === 'blue' ? 'blue' : pendingResult.winningTeam === 'red' ? 'red' : 'cancel';
+          matchState.adminValidated = true;
           const summary = await applyMatchOutcome(matchState, outcome, interaction.user.id);
 
           if (summary) {
@@ -10099,7 +10048,7 @@ async function handleInteraction(interaction) {
 
       if (!hasPLAdminAccess(interaction)) {
         await interaction.update({
-          content: localizeText({ fr: 'Seuls les admins PL peuvent confirmer.', en: 'Only PL admins can confirm.' }),
+          content: localizeText({ fr: 'Seuls les admins Ascension To Heaven peuvent confirmer.', en: 'Only Ascension To Heaven admins can confirm.' }),
           components: []
         });
         return;
@@ -10115,6 +10064,7 @@ async function handleInteraction(interaction) {
       matchResolutionLocks.add(matchState.messageId);
 
       try {
+        matchState.adminValidated = true;
         const summary = await applyMatchOutcome(matchState, outcome, interaction.user.id);
         if (!summary) {
           matchResolutionLocks.delete(matchState.messageId);
@@ -10208,8 +10158,8 @@ async function handleInteraction(interaction) {
     if (!isParticipant && !hasPLAdminRole) {
       await interaction.reply({
         content: localizeText({
-          fr: 'Seuls les joueurs du match et les admins PL peuvent voter.',
-          en: 'Only match participants and PL admins can vote.'
+          fr: 'Seuls les joueurs du match et les admins Ascension To Heaven peuvent voter.',
+          en: 'Only match participants and Ascension To Heaven admins can vote.'
         }),
         flags: MessageFlags.Ephemeral
       });
@@ -10518,8 +10468,8 @@ async function handleInteraction(interaction) {
         const targetUser = await interaction.client.users.fetch(targetId);
         await targetUser.send({
           content: localizeText({
-            fr: `⚠️ Attention : tu as ${voteCount}/${DODGE_VOTES_REQUIRED} votes dodge contre toi sur le match #${matchState.matchId}. Un vote de plus entraînera -${DODGE_ELO_PENALTY} Elo et un verrouillage d'1h.`,
-            en: `⚠️ Warning: you have ${voteCount}/${DODGE_VOTES_REQUIRED} dodge votes against you on match #${matchState.matchId}. One more vote will trigger -${DODGE_ELO_PENALTY} Elo and a 1h lock.`
+            fr: `⚠️ Attention : tu as ${voteCount}/${DODGE_VOTES_REQUIRED} votes dodge contre toi sur le match #${matchState.matchId}. Un vote de plus entraînera -${DODGE_ELO_PENALTY} AP et un verrouillage d'1h.`,
+            en: `⚠️ Warning: you have ${voteCount}/${DODGE_VOTES_REQUIRED} dodge votes against you on match #${matchState.matchId}. One more vote will trigger -${DODGE_ELO_PENALTY} AP and a 1h lock.`
           })
         });
       } catch (err) {
@@ -10535,8 +10485,8 @@ async function handleInteraction(interaction) {
         if (result.success) {
           penaltyMessage = localizeText(
             {
-              fr: '{name} perd {penalty} Elo et prend un verrouillage de 1h pour dodge.',
-              en: '{name} loses {penalty} Elo and receives a 1h lock for dodging.'
+              fr: '{name} perd {penalty} AP et prend un verrouillage de 1h pour dodge.',
+              en: '{name} loses {penalty} AP and receives a 1h lock for dodging.'
             },
             {
               name: player?.displayName || `<@${targetId}>`,
@@ -10563,8 +10513,8 @@ async function handleInteraction(interaction) {
     if (reachedThreshold && !matchState.resolved) {
       const summaryText = localizeText(
         {
-          fr: 'Match annulé automatiquement suite à 4 votes dodge contre {name}. Aucun changement de score Elo.',
-          en: 'Match automatically cancelled after 4 dodge votes against {name}. No Elo changes applied.'
+          fr: 'Match annulé automatiquement suite à 4 votes dodge contre {name}. Aucun changement de score AP.',
+          en: 'Match automatically cancelled after 4 dodge votes against {name}. No AP changes applied.'
         },
         {
           name: player?.displayName || `<@${targetId}>`
@@ -11290,7 +11240,7 @@ async function onReady(readyClient) {
   }, 30 * 60 * 1000);
 
   // Démarrage de la file PL
-  await processPLQueue();
+  runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
 }
 
 async function handleMessage(message) {
@@ -11408,8 +11358,8 @@ async function handleMessage(message) {
   if (PL_DISABLED_COMMANDS.has(command) && !plRolesEnabled) {
     await message.reply({
       content: localizeText({
-        fr: '⛔ Le système PL est actuellement désactivé.',
-        en: '⛔ The PL system is currently disabled.'
+        fr: '⛔ Le système Ascension To Heaven est actuellement désactivé.',
+        en: '⛔ The Ascension To Heaven system is currently disabled.'
       }),
       allowedMentions: { repliedUser: false }
     });
@@ -11574,7 +11524,7 @@ async function handleEndscreenCommand(message) {
         ].join('\n')
       )
       .setColor(0xf1c40f)
-      .setFooter({ text: 'This has NOT been applied yet. Confirm to apply Elo + ratings.' });
+      .setFooter({ text: 'This has NOT been applied yet. Confirm to apply AP + ratings.' });
 
     await thinking.edit({
       content: null,
@@ -11658,7 +11608,7 @@ async function startUnifiedBot() {
   sandbox.attach({ client, supabase, errorLog });
   screentest.attach(client, errorLog);
   pltest.attach(client, errorLog, {
-    assignRandomTeams,
+    assignRandomTeams: ascension.autoDraft,
     computePlRatings,
     kFactor: getKFactorForBestOf(DEFAULT_MATCH_BEST_OF),
     bestOf: DEFAULT_MATCH_BEST_OF

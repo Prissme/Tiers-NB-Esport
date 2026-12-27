@@ -67,7 +67,7 @@ function buildSeasonPlayerProfileEmbed({ playerName, season, profile, localizeTe
       { name: localizeText({ fr: 'Saison', en: 'Season' }), value: `${season.name} (${season.identifier || 'n/a'})`, inline: true },
       { name: localizeText({ fr: 'Tier', en: 'Tier' }), value: profile?.tier || 'Tier E', inline: true },
       { name: localizeText({ fr: 'Points', en: 'Points' }), value: String(profile?.points || 0), inline: true },
-      { name: localizeText({ fr: 'Elo', en: 'Elo' }), value: String(Math.round(Number(profile?.solo_elo || 1000))), inline: true },
+      { name: localizeText({ fr: 'AP', en: 'AP' }), value: String(Math.round(Number(profile?.solo_elo || 0))), inline: true },
       { name: localizeText({ fr: 'Victoires', en: 'Wins' }), value: String(wins), inline: true },
       { name: localizeText({ fr: 'Défaites', en: 'Losses' }), value: String(losses), inline: true },
       { name: localizeText({ fr: 'Parties', en: 'Games' }), value: String(games), inline: true },

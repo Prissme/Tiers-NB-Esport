@@ -20,11 +20,11 @@ function game(channelId) {
 }
 
 function player(id, name, elo) {
-  return { discordId: id, playerId: id, displayName: name, soloElo: elo, wins: 0, losses: 0, games: 0, winStreak: 0, loseStreak: 0, shieldActive: false, shieldThreshold: 0 };
+  return { discordId: id, playerId: id, displayName: name, soloElo: elo, mu: 25 + (elo - 180) / 20, wins: 0, losses: 0, games: 0, winStreak: 0, loseStreak: 0, shieldActive: false, shieldThreshold: 0 };
 }
 
 function view(g) {
-  const lines = ['**Test PL** (joueurs fictifs, rien n\'est enregistré)'];
+  const lines = ['**Test Ascension To Heaven** (joueurs fictifs, rien n\'est enregistré)'];
   if (!g.match) {
     lines.push(`File : ${g.queue.length}/6 ${g.queue.map((p) => p.displayName).join(', ')}`);
   } else {
@@ -130,10 +130,10 @@ async function handleButton(interaction) {
   const g = game(interaction.channelId);
 
   if (!g.match && action === 'join' && !g.queue.some((p) => p.discordId === interaction.user.id)) {
-    g.queue.push(player(interaction.user.id, interaction.user.username, 1000));
+    g.queue.push(player(interaction.user.id, interaction.user.username, 0));
   }
   if (!g.match && action === 'fill') {
-    const elos = [850, 950, 1000, 1100, 1190, 1250];
+    const elos = [0, 40, 90, 140, 210, 320];
     while (g.queue.length < 6) g.queue.push(player(`bot${g.queue.length}`, `Robot ${g.queue.length + 1}`, elos[g.queue.length]));
   }
   if (!g.match && g.queue.length >= 6) {

@@ -1,6 +1,6 @@
 'use strict';
 
-const DEFAULT_BASE_ELO = 1000;
+const DEFAULT_BASE_ELO = 0;
 
 function normalizeIdentifier(value) {
   return String(value || '')

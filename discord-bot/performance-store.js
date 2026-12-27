@@ -358,7 +358,7 @@ class PlayerDataStore {
       const rankedPlayers = source
         .map((entry) => ({
           discord_id: normalizeId(entry.discord_id),
-          weightedScore: Number.isFinite(entry.solo_elo) ? entry.solo_elo : 1000
+          weightedScore: Number.isFinite(entry.solo_elo) ? entry.solo_elo : 0
         }))
         .filter((entry) => Boolean(entry.discord_id))
         .sort((a, b) => b.weightedScore - a.weightedScore);

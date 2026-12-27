@@ -1,0 +1,108 @@
+'use strict';
+// Partie Discord : draft des capitaines, vote 👑 et couronnes enregistrées en base.
+
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, MessageFlags, ComponentType } = require('discord.js');
+const { RULES, pickCaptains, PICK_ORDER } = require('./ascension');
+
+// Draft 1-2-1 dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
+async function runDraft(channel, players) {
+  const { best, first, pool } = pickCaptains(players);
+  const teams = { blue: [best], red: [first] };
+  const captains = { blue: best, red: first };
+  const remaining = [...pool];
+
+  const view = (side) => {
+    const line = (color) => teams[color].map((p) => `<@${p.discordId}>`).join(', ');
+    return {
+      content: [
+        '**Draft Ascension To Heaven**',
+        `🔵 ${line('blue')}`,
+        `🔴 ${line('red')}`,
+        side ? `👑 À <@${captains[side].discordId}> de choisir (30 s)` : '✅ Équipes prêtes'
+      ].join('\n'),
+      components: side
+        ? [new ActionRowBuilder().addComponents(...remaining.map((p) => new ButtonBuilder()
+            .setCustomId(`ascdraft:${p.discordId}`)
+            .setLabel(p.displayName.slice(0, 80))
+            .setStyle(ButtonStyle.Primary)))]
+        : []
+    };
+  };
+
+  const message = await channel.send(view(PICK_ORDER[0]));
+
+  for (const side of PICK_ORDER) {
+    let chosen = remaining[0];
+    // Le dernier joueur est attribué directement
+    if (remaining.length > 1) {
+      await message.edit(view(side));
+      const click = await message.awaitMessageComponent({
+        componentType: ComponentType.Button,
+        time: RULES.pickMs,
+        filter: (i) => {
+          if (i.user.id === captains[side].discordId) return true;
+          i.reply({ content: "Ce n'est pas à toi de choisir.", flags: MessageFlags.Ephemeral }).catch(() => null);
+          return false;
+        }
+      }).catch(() => null);
+      if (click) {
+        chosen = remaining.find((p) => `ascdraft:${p.discordId}` === click.customId) || chosen;
+        await click.deferUpdate().catch(() => null);
+      }
+    }
+    teams[side].push(chosen);
+    remaining.splice(remaining.indexOf(chosen), 1);
+  }
+
+  await message.edit(view(null)).catch(() => null);
+  return teams;
+}
+
+// Bouton posté après un match ; l'identifiant du match suffit, donc il survit aux redémarrages
+function crownPrompt(matchId) {
+  return {
+    content: `Match #${matchId} terminé : donne ton 👑 au coéquipier qui a le mieux mené l'équipe.`,
+    components: [new ActionRowBuilder().addComponents(new ButtonBuilder()
+      .setCustomId(`asc:crown:${matchId}`).setLabel('Donner mon 👑').setStyle(ButtonStyle.Success))]
+  };
+}
+
+async function handleCrown(interaction, supabase) {
+  if (!interaction.customId?.startsWith('asc:')) return false;
+  const [, action, matchId] = interaction.customId.split(':');
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const { data: match, error } = await supabase
+    .from('matches').select('team1_ids,team2_ids,status').eq('id', matchId).single();
+  if (error || match?.status !== 'completed') {
+    await interaction.editReply('Match introuvable.');
+    return true;
+  }
+  const team = [match.team1_ids, match.team2_ids].find((ids) => ids?.includes(interaction.user.id));
+  if (!team) {
+    await interaction.editReply("Tu n'as pas joué ce match.");
+    return true;
+  }
+
+  if (action === 'crown') {
+    const mates = team.filter((id) => id !== interaction.user.id);
+    const members = await Promise.all(mates.map((id) => interaction.guild.members.fetch(id).catch(() => null)));
+    await interaction.editReply({
+      content: 'Qui mérite ton 👑 ?',
+      components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+        .setCustomId(`asc:give:${matchId}`)
+        .addOptions(mates.map((id, i) => ({ label: (members[i]?.displayName || id).slice(0, 100), value: id }))))]
+    });
+    return true;
+  }
+
+  const { data: points, error: rpcError } = await supabase.rpc('give_crown', {
+    p_match_id: Number(matchId), p_giver: interaction.user.id, p_receiver: interaction.values[0]
+  });
+  await interaction.editReply(rpcError
+    ? '❌ Impossible d\'enregistrer ton 👑.'
+    : points < 0 ? 'Tu as déjà donné ton 👑 pour ce match.' : '👑 Envoyé !');
+  return true;
+}
+
+module.exports = { runDraft, crownPrompt, handleCrown };
