@@ -29,6 +29,7 @@ async function renderCard(data) {
   const output = path.join(tmp, 'card.out');
   try {
     const payload = { ...data };
+    if (data.profile) payload.profile = await withAvatar(tmp, data.profile, 'profile');
     if (data.players) payload.players = await withAvatars(tmp, data.players, 'p');
     if (data.teams) {
       payload.teams = {
@@ -76,10 +77,13 @@ const renderQueueStill = (players, size) => timed('image fixe rendue', { players
 const renderMatchCard = (match, still = false) =>
   timed(still ? 'match (image fixe) rendu' : 'match (animation) rendu', { ...match, still });
 
+const renderProfileCard = (profile, still = false) =>
+  timed(still ? 'profil (image fixe) rendu' : 'profil (animation) rendu', { profile, still });
+
 // Prépare le décor en cache après le démarrage, pour que le premier !queue ne le paie pas
 setTimeout(() => {
   renderCard({ players: [], size: 6, still: true })
     .catch((err) => console.error('[QueueCard] préparation impossible :', err.message));
 }, 30_000).unref();
 
-module.exports = { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard };
+module.exports = { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard };

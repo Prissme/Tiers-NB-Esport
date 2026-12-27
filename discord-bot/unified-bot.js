@@ -438,7 +438,7 @@ const QUEUE_CONFIGS = [{ maxEloDifference: null }];
 const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
-const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard } = require('./queue-card');
+const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard } = require('./queue-card');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const athRegister = require('./ath-register');
@@ -3959,7 +3959,7 @@ function hasPLAdminAccess(source) {
 
 // ── Système PL (rôles de rang automatiques + commandes PL), activable via /disablepl et /enablepl ──
 const PL_SYSTEM_SETTING_KEY = 'pl_system_enabled';
-const PL_DISABLED_COMMANDS = new Set(['elo', 'ranks', 'lb', 'leaderboard', 'aplb', 'honorlb']);
+const PL_DISABLED_COMMANDS = new Set(['profile', 'ranks', 'lb', 'leaderboard', 'aplb', 'honorlb']);
 let plRolesEnabled = true;
 
 async function loadPlSystemSetting() {
@@ -5953,81 +5953,61 @@ async function handleQueueCommand(message) {
   }
 }
 
-async function handleEloCommand(message) {
-  const mention = message.mentions.users.first();
-  const targetId = mention ? mention.id : message.author.id;
-  const targetUser = mention || message.author;
+async function handleProfileCommand(message) {
+  const targetUser = message.mentions.users.first() || message.author;
+  const targetId = targetUser.id;
 
-  const siteRanking = await getSiteRankingInfo(targetId);
-
-  let player;
   try {
-    player = await fetchPlayerByDiscordId(targetId);
+    await message.channel.sendTyping().catch(() => null);
+    const [siteRanking, player] = await Promise.all([
+      getSiteRankingInfo(targetId),
+      fetchPlayerByDiscordId(targetId)
+    ]);
+    if (!player) {
+      await message.reply({ content: 'No profile found for this player.', allowedMentions: { repliedUser: false } });
+      return;
+    }
+
+    const ap = Math.round(normalizeRating(player.solo_elo));
+    const rankInfo = getEloRankByRating(ap);
+    const next = getNextEloRank(rankInfo);
+    const floor = Math.max(0, rankInfo.min);
+    // describeStreak renvoie du Markdown et des emojis, illisibles dans une image
+    const { win_streak: winStreak = 0, lose_streak: loseStreak = 0 } = player;
+    const streak = winStreak > 0 ? `${winStreak} W` : loseStreak > 0 ? `${loseStreak} L` : '-';
+    let goal = 'Highest rank reached';
+    if (next) {
+      goal = ap >= next.min
+        ? `Reach the top ${ascension.RULES.heavenSlots} to enter ${next.name}`
+        : `${next.min - ap} AP to ${next.name}`;
+    }
+    const base = await buildCardPlayer(message.guild, targetId, new Map([[targetId, player]]));
+    const profile = {
+      ...base,
+      avatarUrl: targetUser.displayAvatarURL({ extension: 'png', size: 256 }),
+      ap,
+      ranking: siteRanking.rank ? `#${siteRanking.rank}/${siteRanking.totalPlayers}` : '-',
+      honor: player.honor ?? ascension.RULES.honorStart,
+      wins: player.wins || 0,
+      losses: player.losses || 0,
+      streak,
+      goal,
+      progress: next ? (ap - floor) / (next.min - floor) : 1
+    };
+
+    const still = await renderProfileCard(profile, true);
+    const sent = await message.reply({
+      files: [{ attachment: still, name: 'profile.png' }],
+      allowedMentions: { repliedUser: false }
+    });
+    runInBackground('Profile animation', async () => {
+      const gif = await renderProfileCard(profile);
+      await sent.edit({ files: [{ attachment: gif, name: 'profile.gif' }], attachments: [] });
+    });
   } catch (err) {
-    errorLog('Failed to fetch player elo:', err);
-    await message.reply({
-      content: localizeText({
-        fr: 'Erreur lors de la récupération du classement.',
-        en: 'Error while fetching rankings.'
-      })
-    });
-    return;
+    errorLog('Profile card failed:', err?.message || err);
+    await message.reply({ content: 'Unable to load this profile right now.', allowedMentions: { repliedUser: false } });
   }
-
-  if (!player) {
-    await message.reply({
-      content: localizeText({
-        fr: 'Aucun profil AP trouvé pour ce joueur.',
-        en: 'No AP profile found for this player.'
-      })
-    });
-    return;
-  }
-
-  const wins = typeof player.wins === 'number' ? player.wins : 0;
-  const losses = typeof player.losses === 'number' ? player.losses : 0;
-  const winStreak = typeof player.win_streak === 'number' ? player.win_streak : 0;
-  const loseStreak = typeof player.lose_streak === 'number' ? player.lose_streak : 0;
-  const streakInfo = describeStreak(winStreak, loseStreak);
-  const soloElo = normalizeRating(player.solo_elo);
-  const { rank: siteRank, totalPlayers } = siteRanking;
-  const wishedRankLabel =
-    formatEloRankLabel(getEloRankByRating(soloElo)) ||
-    localizeText({ fr: 'Unranked', en: 'Unranked' });
-  const classementLabel = siteRank
-    ? `#**${siteRank}**${totalPlayers ? `/${totalPlayers}` : ''}`
-    : localizeText({ fr: 'Unranked', en: 'Unranked' });
-
-  const embed = new EmbedBuilder()
-    .setTitle(
-      localizeText({
-        fr: 'Profil AP — {name}',
-        en: 'AP profile — {name}'
-      }, { name: player.name || localizeText({ fr: `Joueur ${targetId}`, en: `Player ${targetId}` }) })
-    )
-    .addFields(
-      { name: 'AP', value: `${Math.round(soloElo)}`, inline: true },
-      {
-        name: localizeText({ fr: 'Rang', en: 'Rank' }),
-        value: wishedRankLabel,
-        inline: true
-      },
-      {
-        name: localizeText({ fr: 'Série en cours', en: 'Current streak' }),
-        value: streakInfo.label,
-        inline: true
-      },
-      {
-        name: localizeText({ fr: 'Classement', en: 'Ranking' }),
-        value: classementLabel,
-        inline: true
-      }
-    )
-    .setColor(0x5865f2)
-    .setThumbnail(targetUser.displayAvatarURL({ size: 256 }))
-    .setTimestamp(new Date());
-
-  await message.reply({ embeds: [embed] });
 }
 
 
@@ -9802,7 +9782,7 @@ async function handleInteraction(interaction) {
                 '`!honorlb` — Honor leaderboard',
                 '`!queue` / `!file` — View queue status',
                 '`!lb` / `!leaderboard` — Ascension To Heaven leaderboard',
-                '`!elo` — View your AP',
+                '`!profile [@player]` — View a player profile',
                 '`!ranks` — View ranks',
                 '`!maps` — View maps'
               ].join('\n')
@@ -11435,8 +11415,8 @@ async function handleMessage(message) {
       case 'teams':
         await handleTeamsCommand(message, args);
         break;
-      case 'elo':
-        await handleEloCommand(message, args);
+      case 'profile':
+        await handleProfileCommand(message);
         break;
       case 'ranks':
         await handleRanksCommand(message, args);

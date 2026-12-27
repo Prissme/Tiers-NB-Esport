@@ -322,6 +322,48 @@ def match_scene(data):
     flourish(d, W / 2, 738, PALE)
     return fg, head, mask
 
+def profile_scene(data):
+    p = data['profile']
+    color = RANKS.get(p.get('rank'), RANKS['Abyss'])
+    mask = Image.new('L', (W, H))
+    md = ImageDraw.Draw(mask)
+    name, f = fit(md, p.get('name') or 'Player', 82, 620)
+    md.text((W / 2, 170), name, font=f, fill=255, anchor='mm')
+    fill = layer()
+    fill.paste(gradient((W, 110), ((0, (255, 246, 236)), (.5, (255, 232, 196)), (1, (255, 204, 96)))), (0, 115))
+    fill.putalpha(mask)
+    head = halo_of(fill, (72, 28, 30), 12, 1.4)
+    head.alpha_composite(fill)
+    spaced(ImageDraw.Draw(head), W / 2, 84, 'PROFILE', serif(30), PALE, 10, stroke_width=3, stroke_fill=NAVY)
+
+    fg = layer(NAVY)
+    d = ImageDraw.Draw(fg)
+    d.rounded_rectangle((90, 268, W - 90, 690), 34, fill=(48, 22, 34, 232), outline=GOLD, width=3)
+    d.rounded_rectangle((100, 278, W - 100, 680), 26, outline=(255, 226, 170, 90), width=1)
+    face = avatar(p.get('avatar'), p.get('name') or '?', color, 210)
+    fg.alpha_composite(halo_of(face.crop((-30, -30, face.width + 30, face.height + 30)), color, 15, .9), (155 - 8, 300 - 8 + 0))
+    fg.alpha_composite(face, (169, 322))
+    d = ImageDraw.Draw(fg)
+    spaced(d, 282, 580, str(p.get('rank', 'Abyss')).upper(), serif(38), color, 6)
+    stats = (('AP', p.get('ap')), ('RANKING', p.get('ranking')), ('HONOR', p.get('honor')),
+             ('WINS', p.get('wins')), ('LOSSES', p.get('losses')), ('STREAK', p.get('streak')))
+    for i, (label, value) in enumerate(stats):
+        x, y = 450 + (i % 3) * 206, 308 + (i // 3) * 130
+        d.rounded_rectangle((x, y, x + 188, y + 112), 18, fill=(92, 46, 48, 210), outline=(240, 196, 112, 120), width=1)
+        spaced(d, x + 94, y + 28, label, serif(20), GOLD, 4)
+        text, vf = fit(d, str(value), 38, 170)
+        d.text((x + 94, y + 73), text, font=vf, fill=WHITE, anchor='mm')
+    # progression vers le rang suivant
+    left, right = 450, 1050
+    d.text((left, 590), p.get('goal', ''), font=serif(25), fill=PALE, anchor='lm')
+    d.rounded_rectangle((left, 618, right, 646), 14, fill=NAVY, outline=GOLD, width=2)
+    done = min(1, max(0, p.get('progress', 0)))
+    if done > .03:
+        d.rounded_rectangle((left + 4, 622, left + 4 + (right - left - 8) * done, 642), 10, fill=color)
+    flourish(d, W / 2, 34, PALE)
+    flourish(d, W / 2, 728, PALE)
+    return fg, head, mask
+
 def cached(name, build):
     # les décors fixes sont calculés une fois puis relus (refaits si ce fichier change)
     path = os.path.join(tempfile.gettempdir(), f'ath-{name}-{int(os.path.getmtime(__file__))}.png')
@@ -339,7 +381,9 @@ def render(data, out):
     near = cached('clouds', lambda: cloud_sea(9, 690, 96, (70, 32, 44), (214, 122, 86), 7))
     isles = [(island(300, 2), 20, 120, 0.0), (island(232, 8), 940, 84, 0.5), (island(110, 11, False, .45), 262, 52, 0.25),
              (island(96, 14, True, .45), 872, 290, 0.75)]
-    if data.get('teams'):
+    if data.get('profile'):
+        fg, head, mask = profile_scene(data)
+    elif data.get('teams'):
         fg, head, mask = match_scene(data)
     else:
         size = data.get('size', 6)
