@@ -15,10 +15,10 @@ async function runDraft(channel, players) {
     const line = (color) => teams[color].map((p) => `<@${p.discordId}>`).join(', ');
     return {
       content: [
-        '**Draft Ascension To Heaven**',
+        '**Ascension To Heaven Draft**',
         `🔵 ${line('blue')}`,
         `🔴 ${line('red')}`,
-        side ? `👑 À <@${captains[side].discordId}> de choisir (30 s)` : '✅ Équipes prêtes'
+        side ? `👑 <@${captains[side].discordId}>, your pick (30 s)` : '✅ Teams are ready'
       ].join('\n'),
       components: side
         ? [new ActionRowBuilder().addComponents(...remaining.map((p) => new ButtonBuilder()
@@ -41,7 +41,7 @@ async function runDraft(channel, players) {
         time: RULES.pickMs,
         filter: (i) => {
           if (i.user.id === captains[side].discordId) return true;
-          i.reply({ content: "Ce n'est pas à toi de choisir.", flags: MessageFlags.Ephemeral }).catch(() => null);
+          i.reply({ content: "It's not your turn to pick.", flags: MessageFlags.Ephemeral }).catch(() => null);
           return false;
         }
       }).catch(() => null);
@@ -61,13 +61,13 @@ async function runDraft(channel, players) {
 // Bouton posté après un match ; l'identifiant du match suffit, donc il survit aux redémarrages
 function crownPrompt(matchId) {
   return {
-    content: `Match #${matchId} terminé : donne ton 👑 au coéquipier qui a le mieux mené l'équipe.`,
+    content: `Match #${matchId} is over: give your 👑 to the teammate who led the team best.`,
     components: [new ActionRowBuilder().addComponents(new ButtonBuilder()
-      .setCustomId(`asc:crown:${matchId}`).setLabel('Donner mon 👑').setStyle(ButtonStyle.Success))]
+      .setCustomId(`asc:crown:${matchId}`).setLabel('Give my 👑').setStyle(ButtonStyle.Success))]
   };
 }
 
-async function handleCrown(interaction, supabase) {
+async function handleCrown(interaction, supabase, onHonorChange) {
   if (!interaction.customId?.startsWith('asc:')) return false;
   const [, action, matchId] = interaction.customId.split(':');
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -75,12 +75,12 @@ async function handleCrown(interaction, supabase) {
   const { data: match, error } = await supabase
     .from('matches').select('team1_ids,team2_ids,status').eq('id', matchId).single();
   if (error || match?.status !== 'completed') {
-    await interaction.editReply('Match introuvable.');
+    await interaction.editReply('Match not found.');
     return true;
   }
   const team = [match.team1_ids, match.team2_ids].find((ids) => ids?.includes(interaction.user.id));
   if (!team) {
-    await interaction.editReply("Tu n'as pas joué ce match.");
+    await interaction.editReply("You didn't play this match.");
     return true;
   }
 
@@ -88,7 +88,7 @@ async function handleCrown(interaction, supabase) {
     const mates = team.filter((id) => id !== interaction.user.id);
     const members = await Promise.all(mates.map((id) => interaction.guild.members.fetch(id).catch(() => null)));
     await interaction.editReply({
-      content: 'Qui mérite ton 👑 ?',
+      content: 'Who deserves your 👑?',
       components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
         .setCustomId(`asc:give:${matchId}`)
         .addOptions(mates.map((id, i) => ({ label: (members[i]?.displayName || id).slice(0, 100), value: id }))))]
@@ -99,9 +99,10 @@ async function handleCrown(interaction, supabase) {
   const { data: points, error: rpcError } = await supabase.rpc('give_crown', {
     p_match_id: Number(matchId), p_giver: interaction.user.id, p_receiver: interaction.values[0]
   });
+  if (!rpcError && points >= 0) onHonorChange?.(interaction.values[0]);
   await interaction.editReply(rpcError
-    ? '❌ Impossible d\'enregistrer ton 👑.'
-    : points < 0 ? 'Tu as déjà donné ton 👑 pour ce match.' : '👑 Envoyé !');
+    ? '❌ Unable to save your 👑.'
+    : points < 0 ? 'You already gave your 👑 for this match.' : '👑 Sent! Your teammate gets +1 Honor.');
   return true;
 }
 

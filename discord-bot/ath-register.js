@@ -10,9 +10,9 @@ const pending = new Map(); // id Discord -> profil lu, en attente de confirmatio
 
 const slashCommands = [{
   name: 'register',
-  description: "S'inscrire à Ascension To Heaven avec une capture de ton profil",
+  description: 'Register for Ascension To Heaven with a screenshot of your profile',
   dm_permission: false,
-  options: [{ name: 'profil', description: 'Capture de ton profil en jeu', type: ApplicationCommandOptionType.Attachment, required: true }]
+  options: [{ name: 'profile', description: 'Screenshot of your in-game profile', type: ApplicationCommandOptionType.Attachment, required: true }]
 }];
 
 const PROMPT = `Cette image doit être l'écran de PROFIL d'un joueur de Brawl Stars ou Null's Brawl.
@@ -66,24 +66,24 @@ function ensureRole(guild) {
 
 async function handleCommand(interaction) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const image = interaction.options.getAttachment('profil', true);
+  const image = interaction.options.getAttachment('profile', true);
   if (!image.contentType?.startsWith('image/') || image.size > MAX_IMAGE_BYTES) {
-    return interaction.editReply('❌ Envoie une image de moins de 8 Mo.');
+    return interaction.editReply('❌ Send an image under 8 MB.');
   }
   const download = await fetch(image.url);
   const profile = await readProfile(Buffer.from(await download.arrayBuffer()), image.contentType);
   const name = String(profile.playerName || '').trim().slice(0, 40);
   if (!profile.isProfile || !name) {
-    return interaction.editReply('❌ Je ne reconnais pas un profil lisible. Envoie une capture complète de ton profil.');
+    return interaction.editReply('❌ I can\'t read a profile there. Send a full screenshot of your profile.');
   }
   const tag = normalizeTag(profile.playerTag);
   pending.set(interaction.user.id, { name, tag });
   return interaction.editReply({
-    content: `Pseudo lu : **${name.replace(/([*_~`|>\\])/g, '\\$1')}**${tag ? ` (${tag})` : ''}\nC'est bien toi ?`,
+    content: `Name read: **${name.replace(/([*_~`|>\\])/g, '\\$1')}**${tag ? ` (${tag})` : ''}\nIs that you?`,
     allowedMentions: { parse: [] },
     components: [new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId('athreg:ok').setLabel('Confirmer').setStyle(ButtonStyle.Success),
-      new ButtonBuilder().setCustomId('athreg:no').setLabel('Annuler').setStyle(ButtonStyle.Secondary)
+      new ButtonBuilder().setCustomId('athreg:ok').setLabel('Confirm').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId('athreg:no').setLabel('Cancel').setStyle(ButtonStyle.Secondary)
     )]
   });
 }
@@ -92,7 +92,7 @@ async function handleConfirm(interaction, { supabase, getOrCreatePlayer }) {
   const profile = pending.get(interaction.user.id);
   pending.delete(interaction.user.id);
   if (interaction.customId !== 'athreg:ok' || !profile) {
-    return interaction.update({ content: 'Inscription annulée. Relance /register.', components: [] });
+    return interaction.update({ content: 'Registration cancelled. Run /register again.', components: [] });
   }
   await interaction.deferUpdate();
   const member = await interaction.guild.members.fetch(interaction.user.id);
@@ -103,12 +103,12 @@ async function handleConfirm(interaction, { supabase, getOrCreatePlayer }) {
   if (error) {
     // 23505 = tag déjà pris (index unique)
     return interaction.editReply({
-      content: error.code === '23505' ? '❌ Ce compte est déjà inscrit par quelqu\'un d\'autre. Contacte le staff.' : '❌ Inscription impossible pour le moment.',
+      content: error.code === '23505' ? '❌ This account is already registered by someone else. Contact the staff.' : '❌ Registration is not possible right now.',
       components: []
     });
   }
   await member.roles.add(await ensureRole(interaction.guild), 'Inscription /register');
-  return interaction.editReply({ content: `✅ Inscrit ! Tu as le rôle **${ROLE_NAME}**, tu peux faire \`!join\`.`, components: [] });
+  return interaction.editReply({ content: `✅ Registered! You have the **${ROLE_NAME}** role, you can now use \`!join\`.`, components: [] });
 }
 
 async function handleInteraction(interaction, deps) {
@@ -119,7 +119,7 @@ async function handleInteraction(interaction, deps) {
     await (isCommand ? handleCommand(interaction) : handleConfirm(interaction, deps));
   } catch (err) {
     deps.errorLog('/register :', err?.message || err);
-    const payload = { content: '❌ Erreur pendant l\'inscription, réessaie dans un instant.', components: [] };
+    const payload = { content: '❌ Registration failed, try again in a moment.', components: [] };
     await (interaction.deferred || interaction.replied ? interaction.editReply(payload) : interaction.reply({ ...payload, flags: MessageFlags.Ephemeral })).catch(() => null);
   }
   return true;

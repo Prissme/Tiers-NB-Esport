@@ -57,4 +57,9 @@ function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
 // Premier round du bracket selon le nombre d'équipes (la finale est toujours le round 4).
 const FIRST_ROUND = { 32: 0, 16: 1, 8: 2, 4: 3 };
 
-module.exports = { buildMapsPayload, MAPS_LINES, roundMapsField, FIRST_ROUND };
+// Mappool des tournois (sans doublons), utilisé aussi par Ascension To Heaven
+const MODE_NAMES = { gem_grab: 'Gem Grab', brawl_ball: 'Brawl Ball', heist: 'Heist', hot_zone: 'Hot Zone', knock_out: 'Knockout', wipeout: 'Wipeout' };
+const MAP_POOL = [...new Map(Object.values(SECTIONS).flatMap((sec) => sec.maps)).entries()]
+  .map(([map, mode]) => ({ map, mode: MODE_NAMES[mode], emoji: MODE[mode] }));
+
+module.exports = { MAP_POOL, buildMapsPayload, MAPS_LINES, roundMapsField, FIRST_ROUND };
