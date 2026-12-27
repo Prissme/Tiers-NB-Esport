@@ -101,11 +101,17 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     }
   };
 
-  const response = await fetch(`${endpoint(model)}?key=${GEMINI_API_KEY}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
+  // Modèle surchargé (500/503) : on réessaie après 3 s puis 8 s.
+  let response;
+  for (const delay of [3000, 8000, 0]) {
+    response = await fetch(`${endpoint(model)}?key=${GEMINI_API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (![500, 503].includes(response.status) || !delay) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
