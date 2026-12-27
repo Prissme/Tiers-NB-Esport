@@ -70,8 +70,15 @@ function normalizeRating(value) {
   return typeof value === 'number' ? value : DEFAULT_ELO;
 }
 
+// Seuil d'entrée dans Heaven = AP du 5e joueur (mis à jour par le bot)
+let heavenCutoff = 500;
+function setHeavenCutoff(ap) {
+  heavenCutoff = Math.max(500, Number(ap) || 0);
+}
+
 function getEloRankByRating(rating) {
-  const normalized = normalizeRating(rating);
+  let normalized = normalizeRating(rating);
+  if (normalized >= 500 && normalized < heavenCutoff) normalized = 499;
 
   for (let index = 0; index < ELO_RANKS.length; index += 1) {
     const rank = ELO_RANKS[index];
@@ -146,18 +153,7 @@ function getEloMajorRankLevel(rating) {
 }
 
 function getRankRoleKeyByRating(rating) {
-  const normalized = normalizeRating(rating);
-
-  if (normalized >= 2700) return 'verdoyant';
-  if (normalized >= 2100) return 'grandmaster';
-  if (normalized >= 1750) return 'master';
-  if (normalized >= 1525) return 'legendaire';
-  if (normalized >= 1350) return 'mythique';
-  if (normalized >= 1220) return 'diamant';
-  if (normalized >= 1120) return 'or';
-  if (normalized >= 1050) return 'argent';
-  if (normalized >= 1000) return 'bronze';
-  return 'wished';
+  return getEloRankByRating(rating).name;
 }
 
 
@@ -172,5 +168,6 @@ module.exports = {
   formatEloRankEmoji,
   getNextEloRank,
   getEloMajorRankLevel,
-  getRankRoleKeyByRating
+  getRankRoleKeyByRating,
+  setHeavenCutoff
 };
