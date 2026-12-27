@@ -6,8 +6,8 @@
 // de valider/confirmer avant d'appliquer quoi que ce soit (Elo, notes, etc).
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const endpoint = (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
 const RESPONSE_SCHEMA = {
   type: 'object',
@@ -58,7 +58,7 @@ confidence à "low" plutôt que d'inventer une valeur.`;
  * @param {string} mimeType ex: 'image/png'
  * @returns {Promise<object>} le JSON structuré (voir RESPONSE_SCHEMA)
  */
-async function analyzeEndScreen(imageBuffer, mimeType = 'image/png') {
+async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL) {
   if (!GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY manquante dans les variables d\'environnement.');
   }
@@ -81,7 +81,7 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png') {
     }
   };
 
-  const response = await fetch(`${GEMINI_ENDPOINT}?key=${GEMINI_API_KEY}`, {
+  const response = await fetch(`${endpoint(model)}?key=${GEMINI_API_KEY}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)

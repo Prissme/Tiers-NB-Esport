@@ -26,6 +26,8 @@ const { createClient } = require('@supabase/supabase-js');
 const predictions = require('./predictions');
 const draft = require('./draft');
 const { analyzeEndScreen } = require('./gemini-endscreen');
+const screentest = require('./screentest');
+const pltest = require('./pltest');
 const { createPerformanceStores } = require('./performance-store');
 const seasonSystem = require('./season-system');
 const bracketPredictions = require('./bracket-predictions');
@@ -9278,6 +9280,85 @@ function runInBackground(taskName, task) {
     });
 }
 
+// Calcul d'Elo d'un match terminé, sans aucune écriture (aussi utilisé par « !test pl »).
+// Met à jour les objets joueurs de `state` et renvoie les lignes à enregistrer.
+function computePlRatings(state, outcome) {
+  const blueAvg =
+    state.teams.blue.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
+  const redAvg =
+    state.teams.red.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
+
+  const blueScore = outcome === 'blue' ? 1 : 0;
+  const redScore = outcome === 'red' ? 1 : 0;
+  const matchBestOf = state.bestOf || DEFAULT_MATCH_BEST_OF;
+  const matchKFactor = state.kFactor || getKFactorForBestOf(matchBestOf);
+
+  const updates = [];
+  const changes = [];
+  const shieldLogLines = [];
+
+  for (const [team, score, opponentAvg] of [[state.teams.blue, blueScore, redAvg], [state.teams.red, redScore, blueAvg]]) for (const player of team) {
+    const currentRating = normalizeRating(player.soloElo);
+    const expected = calculateExpectedScore(currentRating, opponentAvg);
+    const personalizedKFactor = getPersonalizedKFactor(player, matchKFactor, currentRating, opponentAvg);
+    let newRating = Math.max(0, Math.round(currentRating + personalizedKFactor * (score - expected)));
+    const winStreakBonus = score === 1 ? Math.min(MAX_WINSTREAK_ELO_BONUS, (player.winStreak || 0) + 1) : 0;
+    if (winStreakBonus > 0) {
+      newRating += winStreakBonus;
+    }
+
+    const crossedThreshold = RANK_THRESHOLDS.find(
+      (threshold) => currentRating < threshold && newRating >= threshold
+    );
+    if (crossedThreshold) {
+      player.shieldActive = true;
+      player.shieldThreshold = crossedThreshold;
+      shieldLogLines.push(`🛡️ Shield activé pour ${player.displayName} au seuil ${crossedThreshold} Elo`);
+    }
+
+    if (player.shieldActive && newRating < player.shieldThreshold) {
+      const shieldedRating = player.shieldThreshold;
+      shieldLogLines.push(`🛡️ Shield utilisé pour ${player.displayName} : ${newRating} → ${shieldedRating}`);
+      newRating = shieldedRating;
+      player.shieldActive = false;
+      player.shieldThreshold = 0;
+    }
+
+    const wins = player.wins + (score === 1 ? 1 : 0);
+    const losses = player.losses + (score === 1 ? 0 : 1);
+    const games = player.games + 1;
+    const winStreak = score === 1 ? (player.winStreak || 0) + 1 : 0;
+    const loseStreak = score === 1 ? 0 : (player.loseStreak || 0) + 1;
+
+    updates.push({
+      id: player.playerId,
+      solo_elo: newRating,
+      wins,
+      losses,
+      games_played: games,
+      win_streak: winStreak,
+      lose_streak: loseStreak,
+      shield_active: player.shieldActive,
+      shield_threshold: player.shieldThreshold
+    });
+    changes.push({
+      player,
+      oldRating: currentRating,
+      newRating,
+      delta: newRating - currentRating
+    });
+
+    player.soloElo = newRating;
+    player.wins = wins;
+    player.losses = losses;
+    player.games = games;
+    player.winStreak = winStreak;
+    player.loseStreak = loseStreak;
+  }
+
+  return { updates, changes, shieldLogLines };
+}
+
 async function applyMatchOutcome(state, outcome, userId) {
   if (state.resolved) {
     return null;
@@ -9310,137 +9391,7 @@ async function applyMatchOutcome(state, outcome, userId) {
     return summary;
   }
 
-  const blueAvg =
-    state.teams.blue.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
-  const redAvg =
-    state.teams.red.reduce((sum, player) => sum + normalizeRating(player.soloElo), 0) / TEAM_SIZE;
-
-  const blueScore = outcome === 'blue' ? 1 : 0;
-  const redScore = outcome === 'red' ? 1 : 0;
-  const matchBestOf = state.bestOf || DEFAULT_MATCH_BEST_OF;
-  const matchKFactor = state.kFactor || getKFactorForBestOf(matchBestOf);
-
-  const updates = [];
-  const changes = [];
-  const shieldLogLines = [];
-
-  for (const player of state.teams.blue) {
-    const currentRating = normalizeRating(player.soloElo);
-    const expected = calculateExpectedScore(currentRating, redAvg);
-    const personalizedKFactor = getPersonalizedKFactor(player, matchKFactor, currentRating, redAvg);
-    let newRating = Math.max(0, Math.round(currentRating + personalizedKFactor * (blueScore - expected)));
-    const winStreakBonus = blueScore === 1 ? Math.min(MAX_WINSTREAK_ELO_BONUS, (player.winStreak || 0) + 1) : 0;
-    if (winStreakBonus > 0) {
-      newRating += winStreakBonus;
-    }
-
-    const crossedThreshold = RANK_THRESHOLDS.find(
-      (threshold) => currentRating < threshold && newRating >= threshold
-    );
-    if (crossedThreshold) {
-      player.shieldActive = true;
-      player.shieldThreshold = crossedThreshold;
-      shieldLogLines.push(`🛡️ Shield activé pour ${player.displayName} au seuil ${crossedThreshold} Elo`);
-    }
-
-    if (player.shieldActive && newRating < player.shieldThreshold) {
-      const shieldedRating = player.shieldThreshold;
-      shieldLogLines.push(`🛡️ Shield utilisé pour ${player.displayName} : ${newRating} → ${shieldedRating}`);
-      newRating = shieldedRating;
-      player.shieldActive = false;
-      player.shieldThreshold = 0;
-    }
-
-    const wins = player.wins + (blueScore === 1 ? 1 : 0);
-    const losses = player.losses + (blueScore === 1 ? 0 : 1);
-    const games = player.games + 1;
-    const winStreak = blueScore === 1 ? (player.winStreak || 0) + 1 : 0;
-    const loseStreak = blueScore === 1 ? 0 : (player.loseStreak || 0) + 1;
-
-    updates.push({
-      id: player.playerId,
-      solo_elo: newRating,
-      wins,
-      losses,
-      games_played: games,
-      win_streak: winStreak,
-      lose_streak: loseStreak,
-      shield_active: player.shieldActive,
-      shield_threshold: player.shieldThreshold
-    });
-    changes.push({
-      player,
-      oldRating: currentRating,
-      newRating,
-      delta: newRating - currentRating
-    });
-
-    player.soloElo = newRating;
-    player.wins = wins;
-    player.losses = losses;
-    player.games = games;
-    player.winStreak = winStreak;
-    player.loseStreak = loseStreak;
-  }
-
-  for (const player of state.teams.red) {
-    const currentRating = normalizeRating(player.soloElo);
-    const expected = calculateExpectedScore(currentRating, blueAvg);
-    const personalizedKFactor = getPersonalizedKFactor(player, matchKFactor, currentRating, blueAvg);
-    let newRating = Math.max(0, Math.round(currentRating + personalizedKFactor * (redScore - expected)));
-    const winStreakBonus = redScore === 1 ? Math.min(MAX_WINSTREAK_ELO_BONUS, (player.winStreak || 0) + 1) : 0;
-    if (winStreakBonus > 0) {
-      newRating += winStreakBonus;
-    }
-
-    const crossedThreshold = RANK_THRESHOLDS.find(
-      (threshold) => currentRating < threshold && newRating >= threshold
-    );
-    if (crossedThreshold) {
-      player.shieldActive = true;
-      player.shieldThreshold = crossedThreshold;
-      shieldLogLines.push(`🛡️ Shield activé pour ${player.displayName} au seuil ${crossedThreshold} Elo`);
-    }
-
-    if (player.shieldActive && newRating < player.shieldThreshold) {
-      const shieldedRating = player.shieldThreshold;
-      shieldLogLines.push(`🛡️ Shield utilisé pour ${player.displayName} : ${newRating} → ${shieldedRating}`);
-      newRating = shieldedRating;
-      player.shieldActive = false;
-      player.shieldThreshold = 0;
-    }
-
-    const wins = player.wins + (redScore === 1 ? 1 : 0);
-    const losses = player.losses + (redScore === 1 ? 0 : 1);
-    const games = player.games + 1;
-    const winStreak = redScore === 1 ? (player.winStreak || 0) + 1 : 0;
-    const loseStreak = redScore === 1 ? 0 : (player.loseStreak || 0) + 1;
-
-    updates.push({
-      id: player.playerId,
-      solo_elo: newRating,
-      wins,
-      losses,
-      games_played: games,
-      win_streak: winStreak,
-      lose_streak: loseStreak,
-      shield_active: player.shieldActive,
-      shield_threshold: player.shieldThreshold
-    });
-    changes.push({
-      player,
-      oldRating: currentRating,
-      newRating,
-      delta: newRating - currentRating
-    });
-
-    player.soloElo = newRating;
-    player.wins = wins;
-    player.losses = losses;
-    player.games = games;
-    player.winStreak = winStreak;
-    player.loseStreak = loseStreak;
-  }
+  const { updates, changes, shieldLogLines } = computePlRatings(state, outcome);
 
   // P3 : un seul upsert groupé au lieu d'une boucle de N updates séquentiels.
   const buildPayload = (update, includeShield) => {
@@ -11398,6 +11349,14 @@ async function handleMessage(message) {
   }
 
   if (sandbox.isSandbox(message.guild?.id)) {
+    if (/^!test\s+pl\b/i.test(content.trim())) {
+      await pltest.handleMessage(message).catch((err) => errorLog('!test pl failed:', err));
+      return;
+    }
+    if (/^!test\s+screen\b/i.test(content.trim())) {
+      await screentest.handleMessage(message).catch((err) => errorLog('!test screen failed:', err));
+      return;
+    }
     if (/^!test(\s+<#\d+>)?$/i.test(content.trim())) {
       await sandbox.setup(message).catch(async (err) => {
         errorLog('!test failed:', err);
@@ -11697,6 +11656,13 @@ async function startUnifiedBot() {
   testflow.attach({ client, supabase, log, warn, errorLog });
   tournament.attach({ client, supabase, log, warn, errorLog, onFinal: sendPointsPreview });
   sandbox.attach({ client, supabase, errorLog });
+  screentest.attach(client, errorLog);
+  pltest.attach(client, errorLog, {
+    assignRandomTeams,
+    computePlRatings,
+    kFactor: getKFactorForBestOf(DEFAULT_MATCH_BEST_OF),
+    bestOf: DEFAULT_MATCH_BEST_OF
+  });
   client.on(Events.InteractionCreate, (interaction) => {
     if (!interaction.isButton() || !interaction.customId.startsWith('vp:apply:')) return;
     handleApplyPointsButton(interaction).catch((err) => errorLog('Bouton Appliquer:', err));
