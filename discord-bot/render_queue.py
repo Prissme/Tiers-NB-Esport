@@ -1,183 +1,351 @@
 """Carte animée de la file Ascension To Heaven : python3 render_queue.py in.json out.gif"""
-import json, math, os, random, sys
+import json, math, os, random, sys, tempfile
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-W, ROW, TOP, FRAMES = 800, 76, 196, 36
-NAVY, WHITE, GOLD = (18, 22, 62), (255, 255, 255), (255, 222, 130)
+W, H, FRAMES, SCALE = 1200, 760, 18, 0.75
+CARD_W, CARD_H, GRID_Y = 172, 270, 392
+NAVY, WHITE, GOLD, PALE = (46, 24, 30), (255, 255, 255), (240, 196, 112), (255, 242, 214)
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEKUYA = os.path.join(HERE, 'Sekuya-Regular.ttf')
+MARCELLUS = os.path.join(HERE, 'Marcellus-Regular.ttf')
 FALLBACK = ['/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
 RANKS = {'Abyss': (178, 140, 255), 'Ruins': (222, 182, 148), 'Citadel': (122, 180, 255),
          'Eclipse': (255, 152, 120), 'Summit': (110, 232, 220), 'Heaven': (255, 214, 92)}
 
 def font(size, text=''):
-    # Sekuya ne couvre pas tous les alphabets : repli sur DejaVu pour ces pseudos
+    # Sekuya ne couvre pas tous les alphabets : repli sur DejaVu (aussi si le fichier manque)
+    paths = [SEKUYA] + FALLBACK
     if any(ord(c) > 0x24F and c not in '’“”…' for c in text):
-        for p in FALLBACK:
-            if os.path.exists(p):
-                return ImageFont.truetype(p, size)
-    return ImageFont.truetype(SEKUYA, size)
+        paths = FALLBACK + [SEKUYA]
+    for p in paths:
+        try:
+            return ImageFont.truetype(p, size)
+        except OSError:
+            continue
+    raise OSError(f'Aucune police lisible (attendue : {SEKUYA})')
 
-def fit(draw, text, size, width):
+def fit(draw, text, size, width, smallest=18):
     f = font(size, text)
-    while draw.textlength(text, font=f) > width and size > 18:
+    while draw.textlength(text, font=f) > width and size > smallest:
         size -= 2
         f = font(size, text)
     while draw.textlength(text, font=f) > width and len(text) > 2:
         text = text[:-2] + '…'
     return text, f
 
-def avatar(path, name, color):
-    s = 4
+def avatar(path, name, color, size):
+    s = 3
+    big = size * s
     try:
-        face = Image.open(path).convert('RGBA').resize((52 * s, 52 * s), Image.LANCZOS)
+        face = Image.open(path).convert('RGBA').resize((big, big), Image.LANCZOS)
     except (OSError, TypeError, AttributeError):
-        face = Image.new('RGBA', (52 * s, 52 * s), (60, 70, 140, 255))
-        ImageDraw.Draw(face).text((26 * s, 26 * s), name[:1].upper(), font=font(28 * s, name[:1]), fill=WHITE, anchor='mm')
-    mask = Image.new('L', face.size)
-    ImageDraw.Draw(mask).ellipse((0, 0, 52 * s - 1, 52 * s - 1), fill=255)
-    im = Image.new('RGBA', (58 * s, 58 * s), color + (0,))
-    ImageDraw.Draw(im).ellipse((0, 0, 58 * s - 1, 58 * s - 1), fill=color + (255,))
-    im.paste(face, (3 * s, 3 * s), mask)
-    return im.resize((58, 58), Image.LANCZOS)
+        face = gradient((big, big), ((0, (176, 104, 80)), (1, (84, 40, 52))))
+        ImageDraw.Draw(face).text((big / 2, big / 2), name[:1].upper(), font=font(big // 2, name[:1]), fill=WHITE, anchor='mm')
+    full = big + 16 * s
+    ring = Image.new('RGBA', (full, full), color + (0,))
+    d = ImageDraw.Draw(ring)
+    d.ellipse((0, 0, full - 1, full - 1), fill=color + (255,))
+    d.ellipse((5 * s, 5 * s, full - 5 * s, full - 5 * s), fill=NAVY + (255,))
+    mask = Image.new('L', (big, big))
+    ImageDraw.Draw(mask).ellipse((0, 0, big - 1, big - 1), fill=255)
+    ring.paste(face, (8 * s, 8 * s), mask)
+    return ring.resize((size + 16, size + 16), Image.LANCZOS)
 
-def sky(h):
-    # nuit céleste en bas, lumière dorée en haut : on « monte » vers la clarté
-    stops = ((0, (255, 236, 190)), (0.16, (176, 160, 232)), (0.45, (66, 74, 168)), (1, (14, 16, 52)))
-    col = Image.new('RGB', (1, h))
-    for y in range(h):
-        t = y / (h - 1)
+def serif(size):
+    try:
+        return ImageFont.truetype(MARCELLUS, size)
+    except OSError:
+        return font(size)
+
+def layer(color=WHITE):
+    return Image.new('RGBA', (W, H), color + (0,))
+
+def gradient(size, stops):
+    col = Image.new('RGB', (1, size[1]))
+    for y in range(size[1]):
+        t = y / max(1, size[1] - 1)
         for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
             if t0 <= t <= t1:
                 k = (t - t0) / (t1 - t0)
                 col.putpixel((0, y), tuple(round(a + (b - a) * k) for a, b in zip(c0, c1)))
-    base = col.resize((W, h)).convert('RGBA')
-    pillar = Image.new('RGBA', base.size, (255, 244, 214, 0))
-    ImageDraw.Draw(pillar).polygon([(W / 2 - 90, 0), (W / 2 + 90, 0), (W / 2 + 270, h), (W / 2 - 270, h)], fill=(255, 244, 214, 62))
-    base.alpha_composite(pillar.filter(ImageFilter.GaussianBlur(45)))
-    rng = random.Random(3)
-    grain = Image.frombytes('L', base.size, bytes(rng.randrange(0, 9) for _ in range(W * h)))
-    base = ImageChops.add(base.convert('RGB'), Image.merge('RGB', (grain,) * 3), 1, -4).convert('RGBA')
-    return base
+    return col.resize(size).convert('RGBA')
 
-def wings(size):
-    s = 3  # dessiné en grand puis réduit : bords de plumes nets
-    im = Image.new('RGBA', (size[0] * s, size[1] * s), (255, 255, 255, 0))
+def halo_of(img, color, radius, strength):
+    out = Image.new('RGBA', img.size, color + (0,))
+    out.putalpha(img.getchannel('A').filter(ImageFilter.GaussianBlur(radius)).point(lambda a: min(255, int(a * strength))))
+    return out
+
+def noise(seed, cell_w, cell_h):
+    # bruit fractal qui se répète horizontalement (les nuages peuvent défiler sans raccord)
+    rng = random.Random(seed)
+    out = None
+    for octave, weight in enumerate((1, .5, .34, .22, .14)):
+        gw = max(2, W // max(1, cell_w >> octave))
+        gh = max(2, H // max(1, cell_h >> octave)) + 2
+        small = Image.frombytes('L', (gw, gh), rng.randbytes(gw * gh))
+        wide = Image.new('L', (gw * 3, gh))
+        for i in range(3):
+            wide.paste(small, (i * gw, 0))
+        big = wide.resize((W * 3, H), Image.BICUBIC).crop((W, 0, W * 2, H))
+        out = big if out is None else Image.blend(out, big, weight / (1 + weight))
+    return out
+
+def cloud_sea(seed, y, radius, shadow, light, blur):
+    # rang de volutes éclairées par le haut, raccordé horizontalement
+    rng = random.Random(seed)
+    im = Image.new('RGBA', (W, H), light + (0,))
+    d = ImageDraw.Draw(im)
+    puffs, x = [], 0
+    while x < W:
+        r = rng.uniform(radius * .5, radius * 1.3)
+        puffs.append((x, y + rng.uniform(-radius * .35, radius * .35), r))
+        x += r * .75
+    d.rectangle((0, y + radius * .3, W, H), fill=shadow + (255,))
+    for x, cy, r in puffs:
+        for px in (x - W, x, x + W):
+            for dx, dy, k in ((0, 0, 1), (-.55, .2, .62), (.5, .14, .7)):
+                cx, yy, rr = px + dx * r, cy + dy * r, r * k
+                d.ellipse((cx - rr, yy - rr * .7, cx + rr, yy + rr * .7), fill=light + (255,))
+                d.ellipse((cx - rr * .94, yy - rr * .48, cx + rr * .94, yy + rr * .95), fill=tuple((a + b) // 2 for a, b in zip(light, shadow)) + (255,))
+                d.ellipse((cx - rr * .8, yy - rr * .14, cx + rr * .8, yy + rr * 1.1), fill=shadow + (255,))
+    im = im.filter(ImageFilter.GaussianBlur(blur))
+    grain = noise(seed, 90, 46).point(lambda v: int(205 + v * .36))
+    alpha = im.getchannel('A')
+    im = ImageChops.multiply(im.convert('RGB'), Image.merge('RGB', (grain,) * 3))
+    im.putalpha(alpha)
+    return im
+
+def sky():
+    base = gradient((W, H), ((0, (58, 32, 48)), (0.2, (124, 66, 66)), (0.4, (214, 124, 78)),
+                             (0.56, (255, 196, 108)), (0.72, (214, 122, 78)), (1, (78, 40, 46))))
+    sun = layer((255, 236, 180))
+    d = ImageDraw.Draw(sun)
+    d.ellipse((W / 2 - 330, 150, W / 2 + 330, 470), fill=(255, 226, 150, 150))
+    d.ellipse((W / 2 - 150, 250, W / 2 + 150, 400), fill=(255, 250, 220, 190))
+    base.alpha_composite(sun.filter(ImageFilter.GaussianBlur(70)))
+    wisps = noise(21, 520, 70).point(lambda v: int(max(0, v - 128) * 1.5))
+    veil = Image.new('RGBA', (W, H), (255, 190, 130, 0))
+    veil.putalpha(wisps)
+    base.alpha_composite(veil.filter(ImageFilter.GaussianBlur(4)))
+    for row in ((3, 418, 34, (206, 116, 80), (255, 216, 146), 4), (5, 466, 58, (174, 88, 70), (255, 196, 124), 5),
+                (8, 540, 82, (134, 66, 60), (246, 166, 102), 6)):
+        base.alpha_composite(cloud_sea(*row))
+    grain = Image.frombytes('L', (W, H), random.Random(3).randbytes(W * H).translate(bytes(i % 5 for i in range(256))))
+    return ImageChops.add(base.convert('RGB'), Image.merge('RGB', (grain,) * 3), 1, -2).convert('RGBA')
+
+def rays():
+    im = layer((255, 232, 190))
+    d = ImageDraw.Draw(im)
+    rng = random.Random(5)
+    for i in range(13):
+        a = 0.25 + i * 0.22 + rng.uniform(-.05, .05)
+        w = rng.uniform(.018, .05)
+        d.polygon([(W / 2, -90), (W / 2 + 1500 * math.cos(a - w), -90 + 1500 * math.sin(a - w)),
+                   (W / 2 + 1500 * math.cos(a + w), -90 + 1500 * math.sin(a + w))], fill=(255, 232, 190, rng.randrange(30, 62)))
+    return im.filter(ImageFilter.GaussianBlur(9))
+
+def island(width, seed, temple=True, haze=0.0):
+    # île flottante : roche, sommet éclairé, temple, cyprès et cascade (dessinée en x3)
+    rng = random.Random(seed)
+    s = 3
+    w, h = width, int(width * 1.2)
+    top = int(h * .42)
+    im = Image.new('RGBA', (w * s, h * s), (70, 36, 40, 0))
+    d = ImageDraw.Draw(im)
+    P = lambda pts: [(x * s, y * s) for x, y in pts]
+    under = [(w * .04, top)]
+    for i in range(1, 14):
+        t = i / 14
+        depth = math.sin(math.pi * t) ** 1.4 * (h - top - 6)
+        under.append((w * (.04 + .92 * t) + rng.uniform(-6, 6), top + depth * rng.uniform(.55, 1)))
+    under.append((w * .96, top))
+    d.polygon(P(under), fill=(84, 44, 44, 255))
+    for i in range(2, len(under) - 2):  # facettes éclairées
+        d.polygon(P([(under[i][0], top + 4), under[i], (under[i][0] + w * .05, top + 4)]),
+                  fill=rng.choice(((132, 70, 52, 255), (108, 56, 48, 255), (62, 32, 40, 255))))
+    d.ellipse(P([(w * .03, top - w * .05), (w * .97, top + w * .06)]), fill=(150, 112, 56, 255))
+    d.ellipse(P([(w * .05, top - w * .05), (w * .95, top + w * .02)]), fill=(214, 166, 80, 255))
+    for x in (.14, .22, .8, .87):
+        tall = w * rng.uniform(.11, .2)
+        d.ellipse(P([(w * x - w * .025, top - tall), (w * x + w * .025, top)]), fill=(92, 74, 40, 255))
+    if temple:
+        x0, x1, base_y = w * .32, w * .7, top - 2
+        col_h = w * .2
+        for i in range(5):
+            x = x0 + (x1 - x0 - w * .035) * i / 4
+            d.rectangle(P([(x, base_y - col_h), (x + w * .035, base_y)]), fill=(255, 224, 172, 255))
+            d.rectangle(P([(x + w * .022, base_y - col_h), (x + w * .035, base_y)]), fill=(184, 122, 92, 255))
+        d.rectangle(P([(x0 - w * .02, base_y - col_h - w * .03), (x1 + w * .02, base_y - col_h)]), fill=(255, 232, 186, 255))
+        d.polygon(P([(x0 - w * .04, base_y - col_h - w * .03), ((x0 + x1) / 2, base_y - col_h - w * .13),
+                     (x1 + w * .04, base_y - col_h - w * .03)]), fill=(232, 176, 118, 255))
+    im = im.resize((w, h), Image.LANCZOS)
+    fall = Image.new('RGBA', (w, h), (255, 236, 205, 0))
+    fd = ImageDraw.Draw(fall)
+    for k in range(5):
+        x = w * .6 + k * 3
+        fd.line([(x, top + 4), (x + rng.uniform(-3, 3), h * .92)], fill=(255, 236, 205, 150 - k * 14), width=2)
+    fade = gradient((w, h), ((0, (255,) * 3), (.55, (255,) * 3), (1, (0,) * 3))).convert('L')
+    fall.putalpha(ImageChops.multiply(fall.getchannel('A'), fade))
+    im.alpha_composite(fall.filter(ImageFilter.GaussianBlur(1.2)))
+    if haze:  # perspective atmosphérique pour les îles lointaines
+        mist = Image.new('RGBA', (w, h), (232, 156, 108, 0))
+        mist.putalpha(im.getchannel('A').point(lambda a: int(a * haze)))
+        im.alpha_composite(mist)
+    return im
+
+def flourish(d, cx, cy, color):
     for side in (-1, 1):
-        for i, angle in enumerate((58, 45, 32, 19, 6, -7)):
-            length = 158 - i * 14
-            rad = math.radians(angle)
-            x0, y0 = W / 2 + side * 248, 160 + i * 5
-            ux, uy = side * math.cos(rad), -math.sin(rad)
-            top, bottom = [], []
-            for k in range(21):
-                t = k / 20
-                half = 13 * math.sin(math.pi * min(t * 0.92 + 0.04, 1)) ** 0.7
-                x, y = x0 + ux * length * t, y0 + uy * length * t
-                top.append(((x - uy * half) * s, (y + ux * half) * s))
-                bottom.append(((x + uy * half) * s, (y - ux * half) * s))
-            d = ImageDraw.Draw(im)
-            d.polygon(top + bottom[::-1], fill=(255, 251, 236, 245), outline=(214, 170, 90, 255), width=2 * s)
-            d.line((x0 * s, y0 * s, (x0 + ux * length * .8) * s, (y0 + uy * length * .8) * s), fill=(226, 190, 112, 255), width=s)
-    im = im.resize(size, Image.LANCZOS)
-    halo = Image.new('RGBA', size, (255, 226, 150, 0))
-    halo.putalpha(im.getchannel('A').filter(ImageFilter.GaussianBlur(10)))
-    halo.alpha_composite(im)
-    return halo
+        d.line([(cx + side * 14, cy), (cx + side * 120, cy)], fill=color, width=2)
+        d.arc((cx + side * 36 - 16, cy - 14, cx + side * 36 + 16, cy + 14), 0 if side < 0 else 180, 300 if side < 0 else 120, fill=color, width=2)
+        d.ellipse((cx + side * 126 - 3, cy - 3, cx + side * 126 + 3, cy + 3), fill=color)
+    d.polygon([(cx, cy - 9), (cx + 9, cy), (cx, cy + 9), (cx - 9, cy)], outline=color, width=2)
 
-def particles(h):
-    rng = random.Random(7)
-    return [(rng.randrange(20, W - 20), rng.randrange(h), rng.choice((5, 8, 12, 18)), rng.random()) for _ in range(34)]
+def spaced(d, cx, y, text, f, fill, gap, **kw):
+    widths = [d.textlength(c, font=f) for c in text]
+    x = cx - (sum(widths) + gap * (len(text) - 1)) / 2
+    for c, cw in zip(text, widths):
+        d.text((x, y), c, font=f, fill=fill, anchor='lm', **kw)
+        x += cw + gap
 
-def background(base, dots, t):
-    im = base.copy()
-    light = Image.new('RGBA', im.size, (255, 240, 200, 0))
-    d = ImageDraw.Draw(light)
-    for i in range(14):
-        a = i * 360 / 14 + t * 360 / 14
-        d.pieslice((W / 2 - 800, -720, W / 2 + 800, 880), a, a + 7, fill=(255, 240, 200, 26))
-    for r, n, turn in ((170, 12, 1), (250, 18, -1)):
-        d.ellipse((W / 2 - r, 80 - r, W / 2 + r, 80 + r), outline=(255, 232, 165, 85), width=2)
-        for i in range(n):
-            a = 2 * math.pi * (i + turn * t) / n
-            x, y = W / 2 + r * math.cos(a), 80 + r * math.sin(a)
-            d.polygon([(x, y - 7), (x + 7, y), (x, y + 7), (x - 7, y)], fill=(255, 236, 180, 150))
-    # blocs lumineux qui s'élèvent, clin d'oeil à Geometry Dash
-    h = im.height
-    for x, y0, size, phase in dots:
-        y = (y0 - t * h) % h if size > 10 else (y0 - 2 * t * h) % h
-        a = int(110 + 100 * math.sin(2 * math.pi * (t + phase)))
-        turn = math.radians(90 * t + 90 * phase)
-        pts = [(x + size * math.cos(turn + k * math.pi / 2), y + size * math.sin(turn + k * math.pi / 2)) for k in range(4)]
-        d.polygon(pts, outline=(255, 250, 230, a), width=2)
-    im.alpha_composite(light)
+def title():
+    mask = Image.new('L', (W, H))
+    d = ImageDraw.Draw(mask)
+    spaced(d, W / 2, 128, 'ASCENSION', serif(128), 255, 6)
+    spaced(d, W / 2, 210, 'TO', serif(34), 255, 14)
+    spaced(d, W / 2, 284, 'HEAVEN', serif(128), 255, 14)
+    for side in (-1, 1):
+        d.line([(W / 2 + side * 62, 210), (W / 2 + side * 210, 210)], fill=255, width=2)
+    fill = layer()
+    fill.paste(gradient((W, 260), ((0, (255, 240, 232)), (.4, (255, 226, 214)), (.55, (255, 244, 190)), (.85, (255, 214, 96)), (1, (255, 240, 170)))), (0, 70))
+    fill.putalpha(mask)
+    out = halo_of(fill, (72, 28, 30), 12, 1.3)
+    out.alpha_composite(halo_of(fill, (255, 204, 120), 5, .8))
+    out.alpha_composite(fill)
+    return out, mask
+
+def arch_mask(w, h, inset=0):
+    s = 3
+    m = Image.new('L', (w * s, h * s))
+    d = ImageDraw.Draw(m)
+    r = (w - 2 * inset) / 2
+    d.ellipse((inset * s, inset * s, (w - inset) * s, (inset + 2 * r) * s), fill=255)
+    d.rectangle((inset * s, (inset + r) * s, (w - inset) * s, (h - inset) * s), fill=255)
+    return m.resize((w, h), Image.LANCZOS)
+
+def card(player):
+    size = (CARD_W, CARD_H)
+    outer = arch_mask(*size)
+    border = ImageChops.subtract(outer, arch_mask(*size, inset=3))
+    hair = ImageChops.subtract(arch_mask(*size, inset=8), arch_mask(*size, inset=9))
+    im = Image.new('RGBA', size, NAVY + (0,))
+    color = None
+    if player is None:
+        im.paste((52, 26, 34, 128), (0, 0), outer)
+        im.paste((255, 236, 200, 150), (0, 0), border)
+        d = ImageDraw.Draw(im)
+        d.ellipse((48, 48, 124, 124), outline=PALE + (150,), width=2)
+        d.line((74, 86, 98, 86), fill=PALE, width=2)
+        d.line((86, 74, 86, 98), fill=PALE, width=2)
+        d.text((86, 198), 'Open spot', font=serif(24), fill=PALE, anchor='mm')
+        return im
+    rank = player.get('rank') if player.get('rank') in RANKS else 'Abyss'
+    color = RANKS[rank]
+    body = gradient(size, ((0, (118, 62, 56)), (.55, (64, 30, 42)), (1, (34, 16, 30))))
+    im.paste(body, (0, 0), outer)
+    im.paste(GOLD + (255,), (0, 0), border)
+    im.paste((255, 226, 170, 110), (0, 0), hair)
+    face = avatar(player.get('avatar'), player.get('name') or '?', color, 112)
+    im.alpha_composite(face, (CARD_W // 2 - face.width // 2, 22))
+    d = ImageDraw.Draw(im)
+    name, nf = fit(d, player.get('name') or 'Player', 23, CARD_W - 20, 14)
+    d.text((CARD_W / 2, 180), name, font=nf, fill=WHITE, anchor='mm')
+    flourish_y = 206
+    d.line((46, flourish_y, CARD_W - 46, flourish_y), fill=GOLD, width=1)
+    d.polygon([(86, 200), (92, 206), (86, 212), (80, 206)], fill=GOLD)
+    spaced(d, CARD_W / 2, 236, rank.upper(), serif(22), color, 3)
     return im
 
-def glow(size, xy, text, f, color, radius):
-    im = Image.new('RGBA', size, color[:3] + (0,))
-    ImageDraw.Draw(im).text(xy, text, font=f, fill=color, anchor='mm', stroke_width=12, stroke_fill=color)
-    im = im.filter(ImageFilter.GaussianBlur(radius))
-    im.putalpha(im.getchannel('A').point(lambda a: min(255, int(a * 1.5))))
-    return im
+def scene(players, size):
+    fg = layer(NAVY)
+    step = CARD_W + 18
+    left = (W - (size * step - 18)) // 2
+    for i in range(size):
+        p = players[i] if i < len(players) else None
+        c = card(p)
+        shade = Image.new('RGBA', (CARD_W + 48, CARD_H + 48), (30, 10, 18, 0))
+        shade.paste(c, (24, 24), c)
+        glow = RANKS.get(p.get('rank'), GOLD) if p else (60, 24, 30)
+        fg.alpha_composite(halo_of(shade, glow, 13, .75), (left + i * step - 24, GRID_Y - 24))
+        fg.alpha_composite(c, (left + i * step, GRID_Y))
+    d = ImageDraw.Draw(fg)
+    n = len(players)
+    status = f'{n} / {size} PLAYERS      ' + ('TYPE !JOIN TO PLAY' if n < size else 'MATCH STARTING')
+    spaced(d, W / 2, 704, status, serif(27), PALE, 4, stroke_width=3, stroke_fill=NAVY)
+    flourish(d, W / 2, 34, PALE)
+    flourish(d, W / 2, 738, PALE)
+    return fg
+
+def cached(name, build):
+    # les décors fixes sont calculés une fois puis relus (refaits si ce fichier change)
+    path = os.path.join(tempfile.gettempdir(), f'ath-{name}-{int(os.path.getmtime(__file__))}.png')
+    try:
+        return Image.open(path).convert('RGBA')
+    except OSError:
+        image = build()
+        image.save(path + f'.{os.getpid()}', 'PNG', compress_level=1)
+        os.replace(path + f'.{os.getpid()}', path)
+        return image
 
 def render(data, out):
-    players, size = data['players'], data.get('size', 6)
-    h = TOP + size * ROW + 92
-    base = sky(h)
-    dots = particles(h)
-    wing = wings((W, h))
-
-    fg = Image.new('RGBA', (W, h))
-    d = ImageDraw.Draw(fg)
-    title, tf = fit(d, 'Ascension To Heaven', 54, W - 90)
-    d.ellipse((W / 2 - 66, 12, W / 2 + 66, 38), outline=GOLD, width=5)
-    d.text((W / 2, 80), title, font=tf, fill=WHITE, anchor='mm', stroke_width=4, stroke_fill=NAVY)
-    n = len(players)
-    missing = max(0, size - n)
-    status = f'{n}/{size} players, ' + (f'{missing} more to start' if missing else 'match starting!')
-    d.rounded_rectangle((150, 130, W - 150, 174), 22, fill=NAVY, outline=GOLD, width=2)
-    text, sf = fit(d, status, 26, W - 340)
-    d.text((W / 2, 152), text, font=sf, fill=GOLD, anchor='mm')
-
-    for i in range(size):
-        y = TOP + i * ROW
-        box = (48, y, W - 48, y + ROW - 10)
-        mid = y + (ROW - 10) / 2
-        if i < n:
-            p = players[i]
-            rank = p.get('rank') if p.get('rank') in RANKS else 'Abyss'
-            d.rounded_rectangle(box, 33, fill=(22, 26, 74, 228), outline=RANKS[rank], width=2)
-            fg.alpha_composite(avatar(p.get('avatar'), p.get('name') or '?', RANKS[rank]), (52, int(mid) - 29))
-            name, nf = fit(d, p.get('name') or 'Player', 32, 400)
-            d.text((134, mid), name, font=nf, fill=WHITE, anchor='lm')
-            d.text((W - 72, mid), rank, font=font(28), fill=RANKS[rank], anchor='rm')
-        else:
-            d.rounded_rectangle(box, 33, fill=(18, 22, 62, 120), outline=(255, 236, 180, 150), width=2)
-            d.text((W / 2, mid), 'Waiting for a player', font=font(24), fill=(226, 228, 255), anchor='mm')
-    d.text((W / 2, h - 44), 'Type !join to play', font=font(32), fill=WHITE, anchor='mm', stroke_width=4, stroke_fill=NAVY)
-
-    halo = glow((W, h), (W / 2, 80), title, tf, (255, 214, 100, 255), 10)
+    size = data.get('size', 6)
+    players = data['players'][:size]
+    base, beams = cached('sky', sky), cached('rays', rays)
+    near = cached('clouds', lambda: cloud_sea(9, 690, 96, (70, 32, 44), (214, 122, 86), 7))
+    isles = [(island(300, 2), 20, 120, 0.0), (island(232, 8), 940, 84, 0.5), (island(110, 11, False, .45), 262, 52, 0.25),
+             (island(96, 14, True, .45), 872, 290, 0.75)]
+    fg = scene(players, size)
+    head, mask = title()
+    rng = random.Random(7)
+    motes = [(rng.randrange(W), rng.randrange(H), rng.choice((2, 2, 3, 4)), rng.random()) for _ in range(46)]
     frames = []
-    for i in range(FRAMES):
-        t = i / FRAMES
-        im = background(base, dots, t)
-        shine = wing.copy()
-        shine.putalpha(wing.getchannel('A').point(lambda a: int(a * (0.82 + 0.18 * math.sin(2 * math.pi * t)))))
-        im.alpha_composite(shine)
-        k = 0.55 + 0.45 * math.sin(2 * math.pi * t)
-        pulse = halo.copy()
-        pulse.putalpha(halo.getchannel('A').point(lambda a: int(a * k)))
+    for n in range(FRAMES):
+        t = n / FRAMES
+        im = base.copy()
+        pulse = beams.copy()
+        k = .75 + .25 * math.sin(2 * math.pi * t)
+        pulse.putalpha(beams.getchannel('A').point(lambda a: int(a * k)))
         im.alpha_composite(pulse)
+        for img, x, y, phase in isles:
+            im.alpha_composite(img, (x, y + int(round(6 * math.sin(2 * math.pi * (t + phase))))))
+        im.alpha_composite(ImageChops.offset(near, int(round(14 * math.sin(2 * math.pi * t))), 0))
+        im.alpha_composite(head)
+        sweep = Image.new('L', (W, H))
+        sx = -200 + t * (W + 400)
+        ImageDraw.Draw(sweep).polygon([(sx, 60), (sx + 50, 60), (sx - 60, 350), (sx - 110, 350)], fill=190)
+        im.paste(WHITE, (0, 0), ImageChops.multiply(sweep, mask))
         im.alpha_composite(fg)
-        frames.append(im.convert('RGB'))
+        dust = layer((255, 224, 160))
+        d = ImageDraw.Draw(dust)
+        for x, y0, r, phase in motes:  # poussières dorées qui s'élèvent
+            y = (y0 - t * H) % H
+            px = x + 10 * math.sin(2 * math.pi * (t + phase))
+            a = int(120 + 110 * math.sin(2 * math.pi * (t * 2 + phase)))
+            d.ellipse((px - r, y - r, px + r, y + r), fill=(255, 232, 176, max(0, a)))
+        im.alpha_composite(dust)
+        frames.append(im.convert('RGB').resize((int(W * SCALE), int(H * SCALE)), Image.LANCZOS))
 
     # Palette commune à toutes les images pour éviter le scintillement
-    sample = Image.new('RGB', (W * 3, h))
-    for j, idx in enumerate((0, FRAMES // 4, FRAMES // 2)):
-        sample.paste(frames[idx], (j * W, 0))
+    fw, fh = frames[0].size
+    sample = Image.new('RGB', (fw * 2, fh + 60))
+    sample.paste(frames[0], (0, 0))
+    sample.paste(frames[FRAMES // 2], (fw, 0))
+    # réserve des teintes aux couleurs de rang, sinon le ciel orange les délave
+    swatch = ImageDraw.Draw(sample)
+    for i, color in enumerate(RANKS.values()):
+        swatch.rectangle((i * fw // 3, fh, (i + 1) * fw // 3 - 1, fh + 59), fill=color)
     palette = sample.quantize(255, method=Image.Quantize.MEDIANCUT)
     frames = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in frames]
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=90, loop=0, disposal=1)
+    frames[0].save(out, save_all=True, append_images=frames[1:], duration=170, loop=0, disposal=1)
 
 if __name__ == '__main__':
     with open(sys.argv[1], encoding='utf-8') as fh:
