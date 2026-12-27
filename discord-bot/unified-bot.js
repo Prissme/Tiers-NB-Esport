@@ -5894,7 +5894,7 @@ async function handleQueueCommand(message) {
 
   await ensureRuntimePlQueueLoaded(message.guild.id);
   const queue = [...getPLQueueByIndex(message.guild.id, 1)];
-  await sendOrUpdateQueueMessage(message.guild, plQueueChannel);
+  runInBackground('Queue message', () => sendOrUpdateQueueMessage(message.guild, plQueueChannel));
 
   try {
     await message.channel.sendTyping().catch(() => null);

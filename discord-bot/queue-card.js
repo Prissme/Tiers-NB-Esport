@@ -6,7 +6,26 @@ const fs = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
+// Dernière carte gardée en mémoire : une file inchangée répond sans recalcul
+let lastKey = null;
+let lastCard = null;
+
 async function renderQueueCard(players, size) {
+  const key = JSON.stringify([players, size]);
+  if (key !== lastKey) {
+    const started = Date.now();
+    const card = renderFresh(players, size);
+    lastKey = key;
+    lastCard = card;
+    card.then(
+      () => console.log(`[QueueCard] rendu en ${Date.now() - started} ms`),
+      () => { if (lastCard === card) lastKey = null; }
+    );
+  }
+  return lastCard;
+}
+
+async function renderFresh(players, size) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'queue-'));
   const input = path.join(tmp, 'in.json');
   const output = path.join(tmp, 'queue.gif');
