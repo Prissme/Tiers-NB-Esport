@@ -440,6 +440,7 @@ const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
+const athRegister = require('./ath-register');
 const draftingPlayers = new Set(); // joueurs en cours de draft
 const activeMatches = new Map();
 const pendingRoomForms = new Map();
@@ -973,10 +974,8 @@ function buildRankGapErrorEmbed() {
 function buildMissingPLRoleEmbed() {
   return new EmbedBuilder()
     .setColor(0xef4444)
-    .setTitle('Rôle Ascension To Heaven requis')
-    .setDescription(
-      `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en Ascension To Heaven.\nPrends ton rôle Ascension To Heaven dans <#${PL_ROLE_CHANNEL_ID}>.`
-    );
+    .setTitle('Inscription requise')
+    .setDescription('Inscris-toi avec `/register` et une capture de ton profil pour jouer en Ascension To Heaven.');
 }
 
 async function addWhiteCheckmarkReaction(message) {
@@ -989,7 +988,7 @@ async function addWhiteCheckmarkReaction(message) {
 
 function buildPLJoinReplyContent(joinResult) {
   if (joinResult.blockedByMissingPLRole) {
-    return `Si tu n'as pas le rôle <@&${PL_PLAYER_ROLE_ID}>, tu ne peux pas jouer en Ascension To Heaven. Le bot te bloque tant que tu ne l'as pas. Prends ton rôle Ascension To Heaven dans <#${PL_ROLE_CHANNEL_ID}>.`;
+    return 'Inscris-toi avec `/register` et une capture de ton profil avant de rejoindre la file.';
   }
 
   if (joinResult.blockedByDodgeLock) {
@@ -1066,7 +1065,7 @@ async function addPlayerToPLQueue(userId, guildContext, options = {}) {
     }
 
     const member = await guildContext.members.fetch(userId).catch(() => null);
-    const hasPlPlayerRole = Boolean(member?.roles?.cache?.has(PL_PLAYER_ROLE_ID));
+    const hasPlPlayerRole = Boolean(athRegister.hasRole(member));
     if (!hasPlPlayerRole) {
       return { added: false, blockedByMissingPLRole: true, queueIndex };
     }
@@ -3359,7 +3358,7 @@ async function handleAdminSlashCommand(interaction) {
     }
 
     const shouldAdd = command === 'addplayer';
-    const hasRole = member.roles.cache.has(PL_PLAYER_ROLE_ID);
+    const hasRole = athRegister.hasRole(member);
 
     if (shouldAdd && hasRole) {
       await interaction.reply({
@@ -3385,9 +3384,9 @@ async function handleAdminSlashCommand(interaction) {
 
     try {
       if (shouldAdd) {
-        await member.roles.add(PL_PLAYER_ROLE_ID, 'Commande /addplayer');
+        await member.roles.add(await athRegister.ensureRole(member.guild), 'Commande /addplayer');
       } else {
-        await member.roles.remove(PL_PLAYER_ROLE_ID, 'Commande /removeplayer');
+        await member.roles.remove(await athRegister.ensureRole(member.guild), 'Commande /removeplayer');
       }
 
       await interaction.reply({
@@ -9438,6 +9437,7 @@ async function applyMatchOutcome(state, outcome, userId) {
 }
 
 async function handleInteraction(interaction) {
+  if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
   if ((interaction.isButton() || interaction.isStringSelectMenu()) && await ascensionUi.handleCrown(interaction, supabase)) return;
   if (interaction.isButton() && Object.values(TOP100_BUTTON_IDS).includes(interaction.customId)) {
     await handleTop100Button(interaction);
@@ -11083,6 +11083,7 @@ async function onReady(readyClient) {
     ...(Array.isArray(bracketPredictions.slashCommands) ? bracketPredictions.slashCommands : []),
     ...(Array.isArray(prissPredictions.slashCommands) ? prissPredictions.slashCommands : []),
     ...registration.slashCommands,
+    ...athRegister.slashCommands,
     ...prescup.slashCommands,
     ...testflow.slashCommands,
     ...tournament.slashCommands,
