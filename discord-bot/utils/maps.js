@@ -1,6 +1,6 @@
 'use strict';
 
-const { MAP_ROTATION } = require('../config/constants');
+const { MAP_POOL } = require('../maps');
 
 function isMissingShieldColumnError(message) {
   if (typeof message !== 'string') {
@@ -15,7 +15,7 @@ function isMissingShieldColumnError(message) {
 
 
 function pickRandomMaps(count) {
-  const available = MAP_ROTATION.slice();
+  const available = MAP_POOL.slice();
   const selections = [];
 
   for (let i = available.length - 1; i > 0; i -= 1) {
