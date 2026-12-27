@@ -3,7 +3,7 @@
 // « !test screen » + capture (serveur de test) : lit les stats et affiche le JSON.
 // Aucune écriture en base : ni Elo, ni match.
 
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder, Events, MessageFlags } = require('discord.js');
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder, Events, MessageFlags, escapeMarkdown } = require('discord.js');
 const { analyzeEndScreen } = require('./gemini-endscreen');
 
 const DEFAULT_MODEL = () => process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -33,12 +33,14 @@ async function analyze(url, type, model) {
   const result = await analyzeEndScreen(Buffer.from(await res.arrayBuffer()), type, model);
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   const players = (result.players || []).map((p) =>
-    `${p.team === 'blue' ? '🔵' : '🔴'} **${p.playerName}** (${p.brawler}) ${p.kills}/${p.deaths}`
-    + `${p.damage != null ? ` · ${p.damage} dmg` : ''}${p.healing ? ` · ${p.healing} soin` : ''}${p.starPlayer ? ' ⭐' : ''}`);
+    `${p.team === 'blue' ? '🔵' : '🔴'} **${escapeMarkdown(String(p.playerName))}** (${p.brawler}) ${p.kills}/${p.deaths}${p.starPlayer ? ' ⭐' : ''}\n`
+    + `dégâts ${p.damage ?? '?'} · soin ${p.healing ?? '?'} · reçus ${p.damageTaken ?? '?'}`
+    + `${p.objective != null ? ` · objectif ${p.objective}` : ''}${p.bannedBrawler ? ` · ban ${p.bannedBrawler}` : ''}`);
   const content = [
     `**${model}** · ${seconds} s · confiance ${result.confidence}`,
-    result.isEndScreen ? `Vainqueur : ${result.winningTeam}` : '⚠️ Pas reconnu comme un écran de fin.',
-    ...players
+    result.isEndScreen ? `${result.gameMode} · ${result.mapName} · vainqueur : ${result.winningTeam}` : '⚠️ Pas reconnu comme un écran de fin.',
+    ...players,
+    ...(result.warnings || []).map((w) => `⚠️ À vérifier : ${w}`)
   ].join('\n').slice(0, 1900);
   return {
     content,

@@ -4,11 +4,13 @@
 // Joueurs fictifs, tout reste en mémoire : aucune écriture en base.
 // L'équilibrage et le calcul d'Elo sont ceux du vrai bot (passés par attach).
 
-const { ActionRowBuilder, ButtonBuilder, ButtonStyle, Events, MessageFlags } = require('discord.js');
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, Events, MessageFlags, escapeMarkdown } = require('discord.js');
+const { nameKey, knownAssignments, botWinner } = require('./gamenames');
 const { analyzeEndScreen } = require('./gemini-endscreen');
 
 let rules = null;
 const games = new Map(); // salon -> { queue, match, reading, log }
+const links = new Map(); // pseudo en jeu -> id Discord (mémoire seulement pour le test)
 
 const button = (id, label, style = ButtonStyle.Secondary) => new ButtonBuilder().setCustomId(`plt:${id}`).setLabel(label).setStyle(style);
 
@@ -30,22 +32,54 @@ function view(g) {
       lines.push(`${label} : ${g.match.teams[color].map((p) => `${p.displayName} (${p.soloElo})`).join(', ')}`);
     }
     if (g.match.resolved) lines.push(g.log);
-    else if (g.reading) lines.push(g.reading.text);
+    else if (g.reading) lines.push(...readingLines(g));
     else lines.push('Envoie `!test pl` avec une capture, ou choisis le vainqueur à la main.');
   }
   const row = [];
   if (!g.match) {
     row.push(button('join', 'Rejoindre', ButtonStyle.Success), button('fill', 'Remplir avec des robots', ButtonStyle.Primary));
   } else if (!g.match.resolved) {
-    if (g.reading?.winner) row.push(button('confirm', 'Confirmer la lecture', ButtonStyle.Success), button('reject', 'Rejeter'));
+    if (g.reading && result(g).winner) row.push(button('confirm', 'Confirmer la lecture', ButtonStyle.Success), button('reject', 'Rejeter'));
     row.push(button('blue', 'Bleue gagne', ButtonStyle.Primary), button('red', 'Rouge gagne', ButtonStyle.Danger));
   }
   row.push(button('reset', 'Tout effacer'));
+  const menu = g.match && !g.match.resolved && g.reading ? whoMenu(g) : null;
   return {
     content: lines.join('\n').slice(0, 1900),
-    components: [new ActionRowBuilder().addComponents(...row.slice(0, 5))],
+    components: [...(menu ? [menu] : []), new ActionRowBuilder().addComponents(...row.slice(0, 5))],
     allowedMentions: { parse: [], repliedUser: false }
   };
+}
+
+const participants = (g) => [...g.match.teams.blue, ...g.match.teams.red];
+const result = (g) => botWinner(g.reading.players, g.reading.screenWinner, g.reading.assigned, g.match.teams);
+
+function readingLines(g) {
+  const { players, assigned } = g.reading;
+  const { winner, problem } = result(g);
+  return [
+    '**Capture lue** (gauche = équipe de celui qui l\'a prise)',
+    ...players.map((p, i) => {
+      const who = participants(g).find((x) => x.discordId === assigned[i]);
+      return `${p.team === 'blue' ? 'Gauche' : 'Droite'} · ${escapeMarkdown(String(p.playerName))} → ${who ? who.displayName : '?'}`;
+    }),
+    winner ? `Vainqueur dans ce match : ${winner === 'blue' ? '🔵 Bleue' : '🔴 Rouge'}` : `⚠️ ${problem}`
+  ];
+}
+
+// Un menu à la fois, pour le premier pseudo pas encore associé.
+function whoMenu(g) {
+  const { players, assigned, skipped } = g.reading;
+  const index = players.findIndex((_, i) => !assigned[i] && !skipped.has(i));
+  const free = participants(g).filter((p) => !Object.values(assigned).includes(p.discordId));
+  if (index < 0 || !free.length) return null;
+  return new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
+    .setCustomId(`plt:who:${index}`)
+    .setPlaceholder(`Qui est ${players[index].playerName} ?`.slice(0, 150))
+    .addOptions(
+      ...free.map((p) => ({ label: p.displayName.slice(0, 100), value: p.discordId })),
+      { label: 'Passer ce pseudo', value: 'skip' }
+    ));
 }
 
 function finish(g, outcome) {
@@ -70,18 +104,19 @@ async function handleMessage(message) {
   const thinking = await message.channel.send('🔎 Lecture de la capture…');
   try {
     const res = await fetch(image.url);
-    const result = await analyzeEndScreen(Buffer.from(await res.arrayBuffer()), image.contentType);
+    const result_ = await analyzeEndScreen(Buffer.from(await res.arrayBuffer()), image.contentType);
     if (g.match !== match || match.resolved) {
       await thinking.edit('Le match a changé pendant la lecture, renvoie la capture.');
       return;
     }
     // Même règle que « !endscreen » : lecture peu sûre = rejetée.
-    const usable = result.isEndScreen && result.confidence !== 'low' && ['blue', 'red'].includes(result.winningTeam);
-    const stats = (result.players || []).map((p) => `${p.team === 'blue' ? '🔵' : '🔴'} ${p.playerName} (${p.brawler}) ${p.kills}/${p.deaths}`);
-    g.reading = {
-      winner: usable ? result.winningTeam : null,
-      text: usable ? [`Lecture : victoire ${result.winningTeam === 'blue' ? 'bleue' : 'rouge'}`, ...stats].join('\n') : '❌ Capture illisible : choisis le vainqueur à la main.'
-    };
+    const players = result_.players || [];
+    if (!result_.isEndScreen || result_.confidence === 'low' || !players.length) {
+      g.reading = null;
+      await thinking.edit('❌ Capture illisible : renvoie-la ou choisis le vainqueur à la main.');
+      return;
+    }
+    g.reading = { players, screenWinner: result_.winningTeam, assigned: knownAssignments(players, participants(g), links), skipped: new Set() };
     await thinking.edit(view(g));
   } catch (err) {
     await thinking.edit(`❌ ${String(err?.message || err).slice(0, 1500)}`);
@@ -106,7 +141,17 @@ async function handleButton(interaction) {
   }
   if (g.match && !g.match.resolved) {
     if (action === 'blue' || action === 'red') finish(g, action);
-    if (action === 'confirm' && g.reading?.winner) finish(g, g.reading.winner);
+    if (action.startsWith('who:') && g.reading) {
+      const index = Number(action.slice(4));
+      const [id] = interaction.values;
+      if (id === 'skip') g.reading.skipped.add(index);
+      else g.reading.assigned[index] = id;
+    }
+    if (action === 'confirm' && g.reading && result(g).winner) {
+      // Les pseudos ne sont mémorisés qu'à la confirmation.
+      for (const [i, id] of Object.entries(g.reading.assigned)) links.set(nameKey(g.reading.players[i].playerName), id);
+      finish(g, result(g).winner);
+    }
     if (action === 'reject') g.reading = null;
   }
   await interaction.update(view(g));
@@ -115,7 +160,7 @@ async function handleButton(interaction) {
 function attach(client, errorLog, plRules) {
   rules = plRules;
   client.on(Events.InteractionCreate, (interaction) => {
-    if (!interaction.isButton() || !interaction.customId.startsWith('plt:')) return;
+    if (!(interaction.isButton() || interaction.isStringSelectMenu()) || !interaction.customId.startsWith('plt:')) return;
     handleButton(interaction).catch((err) => errorLog('pltest:', err?.message || err));
   });
 }

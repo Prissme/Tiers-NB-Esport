@@ -26,38 +26,56 @@ const RESPONSE_SCHEMA = {
           brawler: { type: 'string' },
           kills: { type: 'integer' },
           deaths: { type: 'integer' },
-          damage: { type: 'integer' },
-          healing: { type: 'integer' },
-          starPlayer: { type: 'boolean' }
+          damage: { type: 'integer', nullable: true },
+          damageTaken: { type: 'integer', nullable: true },
+          healing: { type: 'integer', nullable: true },
+          starPlayer: { type: 'boolean' },
+          objective: { type: 'integer', nullable: true },
+          powerLevel: { type: 'integer', nullable: true },
+          bannedBrawler: { type: 'string', nullable: true }
         },
-        required: ['team', 'playerName', 'brawler', 'kills', 'deaths']
+        required: ['team', 'playerName', 'brawler', 'kills', 'deaths', 'damage', 'damageTaken', 'healing', 'starPlayer', 'objective', 'bannedBrawler']
       }
     },
     confidence: { type: 'string', enum: ['high', 'medium', 'low'], description: 'ta confiance globale dans la lecture des chiffres' }
   },
-  required: ['isEndScreen', 'winningTeam', 'players', 'confidence']
+  required: ['isEndScreen', 'gameMode', 'mapName', 'winningTeam', 'players', 'confidence']
 };
 
-const PROMPT = `Tu analyses un screenshot d'écran de fin de partie du jeu mobile Brawl Stars.
-Extrait précisément, pour CHAQUE joueur visible :
-- son pseudo exact (playerName)
-- le brawler qu'il a joué (brawler)
-- kills, deaths, damage (dégâts infligés), healing (soin), et s'il est "star player" (étoile)
-- son équipe (blue = bleu, red = rouge)
+const PROMPT = `Tu analyses l'écran de statistiques de fin de partie de Brawl Stars / Null's Brawl.
 
-Détermine aussi l'équipe gagnante (winningTeam). Si l'écran indique "Victory"/"Défaite"
-associé à une équipe, utilise ça. Si l'image n'est pas un écran de fin de partie
-Brawl Stars ou que les chiffres ne sont pas lisibles, mets isEndScreen à false et
-confidence à "low".
+Disposition :
+- En haut à gauche : VICTOIRE ou DÉFAITE, du point de vue de l'équipe bleue (à gauche).
+  winningTeam = "blue" si VICTOIRE, "red" si DÉFAITE, "unknown" sinon.
+- En haut au centre : le mode de jeu (gameMode) puis le nom de la map (mapName).
+- 3 colonnes bleues à gauche, 3 rouges à droite : une colonne par joueur.
+- En tête de colonne : le pseudo exact (garde symboles, emojis et caractères non latins),
+  puis le niveau (powerLevel) et des icônes d'équipement.
+- Puis les lignes repérées par les icônes au centre. Les 4 premières sont toujours là :
+  1. "kills / deaths"
+  2. poing : damage (dégâts infligés)
+  3. coeur : healing (soin)
+  4. étoile d'impact : damageTaken (dégâts reçus)
+  Certains modes ajoutent une 5e ligne, l'objectif (objective), par exemple les gemmes.
+  Sans 5e ligne, objective vaut null : c'est normal, la confiance n'en dépend pas.
+- Parfois, sous chaque colonne, une icône de brawler barrée : le brawler banni (bannedBrawler).
+  Sans cette icône, bannedBrawler vaut null : c'est normal.
+- "JOUEUR STAR" désigne le joueur starPlayer.
+- brawler : reconnais le personnage en haut de la colonne.
 
-Ne devine JAMAIS un chiffre que tu ne peux pas lire clairement — dans ce cas laisse
-confidence à "low" plutôt que d'inventer une valeur.`;
+Un fond doré sur une case ne change pas sa valeur. Si l'image n'est pas cet écran ou est
+illisible, mets isEndScreen à false et confidence à "low". N'invente JAMAIS une valeur :
+mets null si tu ne peux pas la lire.`;
 
 /**
  * @param {Buffer} imageBuffer
  * @param {string} mimeType ex: 'image/png'
  * @returns {Promise<object>} le JSON structuré (voir RESPONSE_SCHEMA)
  */
+// Liste des brawlers connus, pour que le modèle choisisse un nom existant.
+const BRAWLER_HINT = `\nbrawler et bannedBrawler doivent être un de ces noms, ou "Inconnu" si le portrait ne permet pas de trancher :
+${require('./draft').ALL.join(', ')}.`;
+
 async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL) {
   if (!GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY manquante dans les variables d\'environnement.');
@@ -69,7 +87,7 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     contents: [
       {
         parts: [
-          { text: PROMPT },
+          { text: PROMPT + BRAWLER_HINT },
           { inline_data: { mime_type: mimeType, data: base64Image } }
         ]
       }
@@ -77,7 +95,9 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     generationConfig: {
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
-      temperature: 0
+      temperature: 0,
+      // petits chiffres et portraits : lecture en haute résolution
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH'
     }
   };
 
@@ -106,7 +126,24 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     throw new Error(`Impossible de parser le JSON renvoyé par Gemini: ${err.message}`);
   }
 
+  parsed.warnings = checkStats(parsed);
   return parsed;
+}
+
+// Contrôles de cohérence : repère les lectures à vérifier à la main.
+function checkStats({ isEndScreen, players = [] }) {
+  if (!isEndScreen) return [];
+  const warnings = [];
+  const sum = (team, key) => players.filter((p) => p.team === team).reduce((n, p) => n + (p[key] || 0), 0);
+  for (const team of ['blue', 'red']) {
+    const count = players.filter((p) => p.team === team).length;
+    if (count !== 3) warnings.push(`équipe ${team} : ${count} joueurs lus au lieu de 3`);
+  }
+  if (sum('blue', 'kills') !== sum('red', 'deaths') || sum('red', 'kills') !== sum('blue', 'deaths')) {
+    warnings.push('les kills ne correspondent pas aux morts adverses');
+  }
+  if (players.filter((p) => p.starPlayer).length !== 1) warnings.push('star player non identifié');
+  return warnings;
 }
 
 module.exports = { analyzeEndScreen };

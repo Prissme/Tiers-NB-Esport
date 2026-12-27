@@ -11560,7 +11560,7 @@ async function handleEndscreenCommand(message) {
     const lines = result.players.map(
       (p) =>
         `${p.team === 'blue' ? '🔵' : '🔴'} **${p.playerName}** (${p.brawler}) — ${p.kills}/${p.deaths} K/D` +
-        `${p.damage != null ? `, ${p.damage} dmg` : ''}${p.healing ? `, ${p.healing} heal` : ''}${p.starPlayer ? ' ⭐' : ''}`
+        `, ${p.damage ?? '?'} dmg, ${p.damageTaken ?? '?'} taken, ${p.healing ?? '?'} heal${p.starPlayer ? ' ⭐' : ''}`
     );
 
     const reviewEmbed = new EmbedBuilder()
