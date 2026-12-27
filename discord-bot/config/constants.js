@@ -11,7 +11,7 @@ const LOG_PREFIX = '[UnifiedBot]';
 const DRAFT_RESULTS_PATH = path.join(__dirname, '..', 'data', 'draft-results.json');
 const TEAM_SIZE = 3;
 const MATCH_SIZE = TEAM_SIZE * 2;
-const DEFAULT_ELO = 1000;
+const DEFAULT_ELO = 0; // AP de départ
 const ELO_DIVISOR = 400;
 const TIER_SYNC_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const WORST_PLAYER_ROLE_SYNC_INTERVAL_MS = 10 * 60 * 1000;
@@ -21,7 +21,7 @@ const MIN_VOTES_TO_RESOLVE = Math.max(
 );
 const MAP_CHOICES_COUNT = 3;
 const DODGE_VOTES_REQUIRED = 4;
-const DODGE_ELO_PENALTY = 30;
+const DODGE_ELO_PENALTY = 20; // AP retirés
 const DODGE_QUEUE_LOCK_MS = 60 * 60 * 1000;
 const ROOM_TIER_ORDER = ['E', 'D', 'C', 'B', 'A', 'S'];
 const BEST_OF_VALUES = [3];
@@ -64,6 +64,7 @@ const ROLE_TIER_C = process.env.ROLE_TIER_C || '1482720402428924047';
 const ROLE_TIER_D = process.env.ROLE_TIER_D || '1482720374713094164';
 const ROLE_TIER_E = process.env.ROLE_TIER_E || '1482720350004449302';
 
+// Anciens rôles Elo : uniquement retirés aux joueurs
 const ELO_RANK_ROLE_IDS = {
   wished: '1471941253582032967',
   bronze: '1471941528330178770',
@@ -141,46 +142,23 @@ const MAX_STREAK_K_BONUS = 20;
 const MAX_WINSTREAK_ELO_BONUS = 10;
 const RANK_THRESHOLDS = [2400, 2100, 1800, 1500, 1200];
 
+// Rangs d'Ascension To Heaven (100 AP par rang ; Heaven = top 5 à 500 AP ou plus)
 const ELO_RANKS = [
-  { min: 2700, name: 'Verdoyant', numeral: null, emoji: VERDOYANT_EMOJI },
-  { min: 2400, name: 'Grand Master', numeral: 'III', emoji: GRANDMASTER_EMOJI },
-  { min: 2250, name: 'Grand Master', numeral: 'II', emoji: GRANDMASTER_EMOJI },
-  { min: 2100, name: 'Grand Master', numeral: 'I', emoji: GRANDMASTER_EMOJI },
-  { min: 1950, name: 'Master', numeral: 'III', emoji: MASTER_EMOJI },
-  { min: 1850, name: 'Master', numeral: 'II', emoji: MASTER_EMOJI },
-  { min: 1750, name: 'Master', numeral: 'I', emoji: MASTER_EMOJI },
-  { min: 1675, name: 'Légendaire', numeral: 'III', emoji: LEGENDARY_EMOJI },
-  { min: 1600, name: 'Légendaire', numeral: 'II', emoji: LEGENDARY_EMOJI },
-  { min: 1525, name: 'Légendaire', numeral: 'I', emoji: LEGENDARY_EMOJI },
-  { min: 1450, name: 'Mythique', numeral: 'III', emoji: MYTHIC_EMOJI },
-  { min: 1400, name: 'Mythique', numeral: 'II', emoji: MYTHIC_EMOJI },
-  { min: 1350, name: 'Mythique', numeral: 'I', emoji: MYTHIC_EMOJI },
-  { min: 1300, name: 'Diamant', numeral: 'III', emoji: DIAMOND_EMOJI },
-  { min: 1260, name: 'Diamant', numeral: 'II', emoji: DIAMOND_EMOJI },
-  { min: 1220, name: 'Diamant', numeral: 'I', emoji: DIAMOND_EMOJI },
-  { min: 1180, name: 'Gold', numeral: 'III', emoji: GOLD_EMOJI },
-  { min: 1150, name: 'Gold', numeral: 'II', emoji: GOLD_EMOJI },
-  { min: 1120, name: 'Gold', numeral: 'I', emoji: GOLD_EMOJI },
-  { min: 1090, name: 'Silver', numeral: 'III', emoji: SILVER_EMOJI },
-  { min: 1070, name: 'Silver', numeral: 'II', emoji: SILVER_EMOJI },
-  { min: 1050, name: 'Silver', numeral: 'I', emoji: SILVER_EMOJI },
-  { min: 1030, name: 'Bronze', numeral: 'III', emoji: BRONZE_EMOJI },
-  { min: 1020, name: 'Bronze', numeral: 'II', emoji: BRONZE_EMOJI },
-  { min: 1000, name: 'Bronze', numeral: 'I', emoji: BRONZE_EMOJI },
-  { min: -Infinity, name: 'Wished', numeral: null, emoji: WISHED_EMOJI }
+  { min: 500, name: 'Heaven', numeral: null, emoji: '☁️' },
+  { min: 400, name: 'Summit', numeral: null, emoji: '🏔️' },
+  { min: 300, name: 'Eclipse', numeral: null, emoji: '🌘' },
+  { min: 200, name: 'Citadel', numeral: null, emoji: '🏰' },
+  { min: 100, name: 'Ruins', numeral: null, emoji: '🏚️' },
+  { min: -Infinity, name: 'Abyss', numeral: null, emoji: '🕳️' }
 ];
 
 const ELO_MAJOR_RANK_ORDER = {
-  Wished: 0,
-  Bronze: 1,
-  Silver: 2,
-  Gold: 3,
-  Diamant: 4,
-  Mythique: 5,
-  'Légendaire': 6,
-  Master: 7,
-  'Grand Master': 8,
-  Verdoyant: 9
+  Abyss: 0,
+  Ruins: 1,
+  Citadel: 2,
+  Eclipse: 3,
+  Summit: 4,
+  Heaven: 5
 };
 
 const PRISSCUP_RULES_EN = `📘 PRISS Cup – Rulebook (3v3 – 8 teams)
