@@ -438,6 +438,7 @@ const QUEUE_CONFIGS = [{ maxEloDifference: null }];
 const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
+const { renderQueueCard } = require('./queue-card');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const athRegister = require('./ath-register');
@@ -5892,21 +5893,35 @@ async function handleQueueCommand(message) {
   }
 
   await ensureRuntimePlQueueLoaded(message.guild.id);
-  const primaryQueue = getPLQueueByIndex(message.guild.id, 1);
+  const queue = [...getPLQueueByIndex(message.guild.id, 1)];
   await sendOrUpdateQueueMessage(message.guild, plQueueChannel);
 
-  const primaryDetails = await formatPLQueueDetails(primaryQueue);
-  const descriptionFr = [
-    `Players in queue: **${primaryQueue.length}/${MATCH_SIZE}**`,
-    primaryDetails.en
-  ].join('\n');
-  const embed = new EmbedBuilder()
-    .setTitle('Ascension To Heaven')
-    .setDescription(descriptionFr)
-    .setColor(0x3498db)
-    .setTimestamp(new Date());
-
-  await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } });
+  try {
+    await message.channel.sendTyping().catch(() => null);
+    const profiles = queue.length
+      ? await performanceStores.playerStore.getPlayersByDiscordIds(queue.map((id) => id.toString()))
+      : new Map();
+    const players = await Promise.all(queue.map(async (id) => {
+      const profile = profiles.get(id.toString());
+      const member = await message.guild.members.fetch(id.toString()).catch(() => null);
+      return {
+        name: member?.displayName || profile?.name || 'Player',
+        avatarUrl: member?.displayAvatarURL({ extension: 'png', size: 128 }),
+        rank: getEloRankByRating(profile?.solo_elo).name
+      };
+    }));
+    const gif = await renderQueueCard(players, MATCH_SIZE);
+    await message.reply({
+      files: [{ attachment: gif, name: 'queue.gif' }],
+      allowedMentions: { repliedUser: false }
+    });
+  } catch (err) {
+    errorLog('Queue card failed:', err?.message || err);
+    await message.reply({
+      content: `Ascension To Heaven: **${queue.length}/${MATCH_SIZE}** players in queue. Type \`!join\` to play.`,
+      allowedMentions: { repliedUser: false }
+    });
+  }
 }
 
 async function handleEloCommand(message) {
