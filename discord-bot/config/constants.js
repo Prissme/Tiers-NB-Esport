@@ -2,11 +2,6 @@
 
 const path = require('path');
 
-function normalizeBestOfEnvInput(value) {
-  const parsed = Number.parseInt(value, 10);
-  return [3].includes(parsed) ? parsed : null;
-}
-
 const LOG_PREFIX = '[UnifiedBot]';
 const DRAFT_RESULTS_PATH = path.join(__dirname, '..', 'data', 'draft-results.json');
 const TEAM_SIZE = 3;
@@ -19,13 +14,13 @@ const MIN_VOTES_TO_RESOLVE = Math.max(
   1,
   Number.parseInt(process.env.MIN_VOTES_TO_RESOLVE || '4', 10)
 );
-const MAP_CHOICES_COUNT = 3;
+const MAP_CHOICES_COUNT = 1;
 const DODGE_VOTES_REQUIRED = 4;
 const DODGE_ELO_PENALTY = 20; // AP retirés
 const DODGE_QUEUE_LOCK_MS = 60 * 60 * 1000;
 const ROOM_TIER_ORDER = ['E', 'D', 'C', 'B', 'A', 'S'];
-const BEST_OF_VALUES = [3];
-const DEFAULT_MATCH_BEST_OF = normalizeBestOfEnvInput(process.env.DEFAULT_MATCH_BEST_OF) || 3;
+const BEST_OF_VALUES = [1];
+const DEFAULT_MATCH_BEST_OF = 1;
 const MAX_QUEUE_ELO_DIFFERENCE = 175;
 const MAX_MATCHMAKING_MAJOR_RANK_GAP = 3;
 const PL_QUEUE_CHANNEL_ID = process.env.PL_QUEUE_CHANNEL_ID || '1442580781527732334';
