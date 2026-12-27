@@ -1,49 +1,42 @@
 'use strict';
 
-// Carte animée de !queue (Pillow) : ni AP ni classement ne sont transmis au rendu.
+// Cartes animées (Pillow) de !queue et des matchs : ni AP ni classement ne sont transmis au rendu.
 const { execFile } = require('child_process');
 const fs = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
-// Dernière carte gardée en mémoire : une file inchangée répond sans recalcul
-let lastKey = null;
-let lastCard = null;
-
-async function renderQueueCard(players, size) {
-  const key = JSON.stringify([players, size]);
-  if (key !== lastKey) {
-    const started = Date.now();
-    const card = renderFresh(players, size);
-    lastKey = key;
-    lastCard = card;
-    card.then(
-      () => console.log(`[QueueCard] rendu en ${Date.now() - started} ms`),
-      () => { if (lastCard === card) lastKey = null; }
-    );
+// Remplace l'URL de la photo par un fichier local ; en cas d'échec, le rendu affiche l'initiale
+async function withAvatar(tmp, { avatarUrl, ...player }, label) {
+  if (!avatarUrl) return player;
+  try {
+    const res = await fetch(avatarUrl, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return player;
+    const file = path.join(tmp, `avatar-${label}.png`);
+    await fs.writeFile(file, Buffer.from(await res.arrayBuffer()));
+    return { ...player, avatar: file };
+  } catch {
+    return player;
   }
-  return lastCard;
 }
 
-async function renderFresh(players, size) {
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'queue-'));
+const withAvatars = (tmp, players, prefix) =>
+  Promise.all(players.map((player, i) => withAvatar(tmp, player, `${prefix}${i}`)));
+
+async function renderCard(data) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'card-'));
   const input = path.join(tmp, 'in.json');
-  const output = path.join(tmp, 'queue.gif');
+  const output = path.join(tmp, 'card.out');
   try {
-    // Photos de profil téléchargées ici ; en cas d'échec, le rendu affiche l'initiale
-    const cards = await Promise.all(players.map(async ({ avatarUrl, ...player }, i) => {
-      if (!avatarUrl) return player;
-      try {
-        const res = await fetch(avatarUrl, { signal: AbortSignal.timeout(5000) });
-        if (!res.ok) return player;
-        const file = path.join(tmp, `avatar-${i}.png`);
-        await fs.writeFile(file, Buffer.from(await res.arrayBuffer()));
-        return { ...player, avatar: file };
-      } catch {
-        return player;
-      }
-    }));
-    await fs.writeFile(input, JSON.stringify({ players: cards, size }), 'utf-8');
+    const payload = { ...data };
+    if (data.players) payload.players = await withAvatars(tmp, data.players, 'p');
+    if (data.teams) {
+      payload.teams = {
+        blue: await withAvatars(tmp, data.teams.blue, 'b'),
+        red: await withAvatars(tmp, data.teams.red, 'r')
+      };
+    }
+    await fs.writeFile(input, JSON.stringify(payload), 'utf-8');
     await new Promise((resolve, reject) => {
       execFile(
         process.env.PYTHON_BIN || 'python3',
@@ -58,4 +51,35 @@ async function renderFresh(players, size) {
   }
 }
 
-module.exports = { renderQueueCard };
+async function timed(label, data) {
+  const started = Date.now();
+  const image = await renderCard(data);
+  console.log(`[QueueCard] ${label} en ${Date.now() - started} ms`);
+  return image;
+}
+
+// Dernière carte de file gardée en mémoire : une file inchangée répond sans recalcul
+let cache = { key: null, gif: null };
+
+const cachedQueueCard = (players, size) =>
+  (cache.key === JSON.stringify([players, size]) ? cache.gif : null);
+
+async function renderQueueCard(players, size) {
+  const gif = await timed('animation rendue', { players, size });
+  cache = { key: JSON.stringify([players, size]), gif };
+  return gif;
+}
+
+const renderQueueStill = (players, size) => timed('image fixe rendue', { players, size, still: true });
+
+// match = { matchId, map, mode, teams: { blue, red } }
+const renderMatchCard = (match, still = false) =>
+  timed(still ? 'match (image fixe) rendu' : 'match (animation) rendu', { ...match, still });
+
+// Prépare le décor en cache après le démarrage, pour que le premier !queue ne le paie pas
+setTimeout(() => {
+  renderCard({ players: [], size: 6, still: true })
+    .catch((err) => console.error('[QueueCard] préparation impossible :', err.message));
+}, 30_000).unref();
+
+module.exports = { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard };

@@ -438,7 +438,7 @@ const QUEUE_CONFIGS = [{ maxEloDifference: null }];
 const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
-const { renderQueueCard } = require('./queue-card');
+const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard } = require('./queue-card');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const athRegister = require('./ath-register');
@@ -5887,6 +5887,34 @@ async function handleLeaveCommand(message) {
   await sendOrUpdateQueueStatusMessage(message.guild, message.channel);
 }
 
+// Ce que les cartes affichent d'un joueur : pseudo, photo et rang (jamais les AP)
+async function buildCardPlayer(cardGuild, id, profiles) {
+  const profile = profiles.get(id.toString());
+  const member = await cardGuild.members.fetch(id.toString()).catch(() => null);
+  return {
+    name: member?.displayName || profile?.name || 'Player',
+    avatarUrl: member?.displayAvatarURL({ extension: 'png', size: 128 }),
+    rank: getEloRankByRating(profile?.solo_elo).name
+  };
+}
+
+// Image fixe d'abord, puis l'animation ; le message et ses boutons sont déjà en place
+async function attachMatchCard(sentMessage, cardGuild, state) {
+  const ids = [...state.teams.blue, ...state.teams.red].map((player) => player.discordId.toString());
+  const profiles = await performanceStores.playerStore.getPlayersByDiscordIds(ids);
+  const team = (players) => Promise.all(players.map((player) => buildCardPlayer(cardGuild, player.discordId, profiles)));
+  const match = {
+    matchId: state.matchId,
+    map: state.primaryMap?.map,
+    mode: state.primaryMap?.mode,
+    teams: { blue: await team(state.teams.blue), red: await team(state.teams.red) }
+  };
+  const still = await renderMatchCard(match, true);
+  await sentMessage.edit({ files: [{ attachment: still, name: 'match.png' }], attachments: [] });
+  const gif = await renderMatchCard(match);
+  await sentMessage.edit({ files: [{ attachment: gif, name: 'match.gif' }], attachments: [] });
+}
+
 async function handleQueueCommand(message) {
   if (!message.guild || message.guild.id !== DISCORD_GUILD_ID) {
     return;
@@ -5901,20 +5929,21 @@ async function handleQueueCommand(message) {
     const profiles = queue.length
       ? await performanceStores.playerStore.getPlayersByDiscordIds(queue.map((id) => id.toString()))
       : new Map();
-    const players = await Promise.all(queue.map(async (id) => {
-      const profile = profiles.get(id.toString());
-      const member = await message.guild.members.fetch(id.toString()).catch(() => null);
-      return {
-        name: member?.displayName || profile?.name || 'Player',
-        avatarUrl: member?.displayAvatarURL({ extension: 'png', size: 128 }),
-        rank: getEloRankByRating(profile?.solo_elo).name
-      };
-    }));
-    const gif = await renderQueueCard(players, MATCH_SIZE);
-    await message.reply({
-      files: [{ attachment: gif, name: 'queue.gif' }],
+    const players = await Promise.all(queue.map((id) => buildCardPlayer(message.guild, id, profiles)));
+    const ready = cachedQueueCard(players, MATCH_SIZE);
+    const sent = await message.reply({
+      files: [ready
+        ? { attachment: ready, name: 'queue.gif' }
+        : { attachment: await renderQueueStill(players, MATCH_SIZE), name: 'queue.png' }],
       allowedMentions: { repliedUser: false }
     });
+    if (!ready) {
+      // L'animation remplace l'image fixe dès qu'elle est prête
+      runInBackground('Queue animation', async () => {
+        const gif = await renderQueueCard(players, MATCH_SIZE);
+        await sent.edit({ files: [{ attachment: gif, name: 'queue.gif' }], attachments: [] });
+      });
+    }
   } catch (err) {
     errorLog('Queue card failed:', err?.message || err);
     await message.reply({
@@ -9225,6 +9254,7 @@ async function startMatch(participants, fallbackChannel, isPl = false, draftedTe
 
   const sentMessage = await channel.send(messagePayload);
   state.messageId = sentMessage.id;
+  runInBackground('Match card', () => attachMatchCard(sentMessage, guildContext, state));
   await ensureLobbyRoleThreadPermissions(channel, lobbyRole);
   const matchThread = await createMatchThread(channel, state.matchId, lobbyRole, participantIds);
   if (matchThread) {

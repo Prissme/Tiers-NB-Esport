@@ -285,6 +285,43 @@ def scene(players, size):
     flourish(d, W / 2, 738, PALE)
     return fg
 
+TEAMS = (('blue', 'BLUE TEAM', (96, 170, 255)), ('red', 'RED TEAM', (255, 104, 104)))
+
+def match_scene(data):
+    fg = layer(NAVY)
+    mask = Image.new('L', (W, H))
+    md = ImageDraw.Draw(mask)
+    name, f = fit(md, str(data.get('map') or 'Unknown map'), 100, W - 420)
+    md.text((W / 2, 188), name, font=serif(f.size) if name.isascii() else f, fill=255, anchor='mm')
+    head = layer()
+    head.paste(gradient((W, 130), ((0, (255, 246, 236)), (.5, (255, 232, 196)), (1, (255, 204, 96)))), (0, 122))
+    head.putalpha(mask)
+    fill = head
+    head = halo_of(fill, (72, 28, 30), 12, 1.4)
+    head.alpha_composite(fill)
+    d = ImageDraw.Draw(head)
+    spaced(d, W / 2, 80, f"MATCH #{data.get('matchId', '?')}", serif(30), PALE, 6, stroke_width=3, stroke_fill=NAVY)
+    spaced(d, W / 2, 272, str(data.get('mode') or '').upper() + '  •  BEST OF 1', serif(30), PALE, 4, stroke_width=3, stroke_fill=NAVY)
+    d = ImageDraw.Draw(fg)
+    step = CARD_W + 14
+    for side, (key, label, color) in enumerate(TEAMS):
+        x0 = 24 if side == 0 else W - 24 - 3 * step + 14
+        mid = x0 + (3 * step - 14) / 2
+        d.rounded_rectangle((mid - 150, 330, mid + 150, 376), 23, fill=NAVY, outline=color, width=3)
+        spaced(d, mid, 353, label, serif(28), color, 5)
+        for i, player in enumerate(data['teams'][key][:3]):
+            c = card(player)
+            shade = Image.new('RGBA', (CARD_W + 48, CARD_H + 48), color + (0,))
+            shade.paste(c, (24, 24), c)
+            fg.alpha_composite(halo_of(shade, color, 12, 1.0), (x0 + i * step - 24, GRID_Y - 24))
+            fg.alpha_composite(c, (x0 + i * step, GRID_Y))
+    d.polygon([(W / 2, 496), (W / 2 + 30, 530), (W / 2, 564), (W / 2 - 30, 530)], fill=NAVY, outline=GOLD, width=3)
+    d.text((W / 2, 530), 'VS', font=serif(28), fill=PALE, anchor='mm')
+    spaced(d, W / 2, 704, 'VOTE THE RESULT WITH THE BUTTONS', serif(27), PALE, 4, stroke_width=3, stroke_fill=NAVY)
+    flourish(d, W / 2, 34, PALE)
+    flourish(d, W / 2, 738, PALE)
+    return fg, head, mask
+
 def cached(name, build):
     # les décors fixes sont calculés une fois puis relus (refaits si ce fichier change)
     path = os.path.join(tempfile.gettempdir(), f'ath-{name}-{int(os.path.getmtime(__file__))}.png')
@@ -297,18 +334,21 @@ def cached(name, build):
         return image
 
 def render(data, out):
-    size = data.get('size', 6)
-    players = data['players'][:size]
+    still = data.get('still', False)  # aperçu immédiat : une seule image
     base, beams = cached('sky', sky), cached('rays', rays)
     near = cached('clouds', lambda: cloud_sea(9, 690, 96, (70, 32, 44), (214, 122, 86), 7))
     isles = [(island(300, 2), 20, 120, 0.0), (island(232, 8), 940, 84, 0.5), (island(110, 11, False, .45), 262, 52, 0.25),
              (island(96, 14, True, .45), 872, 290, 0.75)]
-    fg = scene(players, size)
-    head, mask = title()
+    if data.get('teams'):
+        fg, head, mask = match_scene(data)
+    else:
+        size = data.get('size', 6)
+        fg = scene(data['players'][:size], size)
+        head, mask = title()
     rng = random.Random(7)
     motes = [(rng.randrange(W), rng.randrange(H), rng.choice((2, 2, 3, 4)), rng.random()) for _ in range(46)]
     frames = []
-    for n in range(FRAMES):
+    for n in range(1 if still else FRAMES):
         t = n / FRAMES
         im = base.copy()
         pulse = beams.copy()
@@ -334,6 +374,10 @@ def render(data, out):
         im.alpha_composite(dust)
         frames.append(im.convert('RGB').resize((int(W * SCALE), int(H * SCALE)), Image.LANCZOS))
 
+    if still:
+        frames[0].save(out, 'PNG', compress_level=1)
+        return
+
     # Palette commune à toutes les images pour éviter le scintillement
     fw, fh = frames[0].size
     sample = Image.new('RGB', (fw * 2, fh + 60))
@@ -345,7 +389,7 @@ def render(data, out):
         swatch.rectangle((i * fw // 3, fh, (i + 1) * fw // 3 - 1, fh + 59), fill=color)
     palette = sample.quantize(255, method=Image.Quantize.MEDIANCUT)
     frames = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in frames]
-    frames[0].save(out, save_all=True, append_images=frames[1:], duration=170, loop=0, disposal=1)
+    frames[0].save(out, 'GIF', save_all=True, append_images=frames[1:], duration=170, loop=0, disposal=1)
 
 if __name__ == '__main__':
     with open(sys.argv[1], encoding='utf-8') as fh:
