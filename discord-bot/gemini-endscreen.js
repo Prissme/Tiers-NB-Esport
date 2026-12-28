@@ -7,6 +7,8 @@
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+// Les portraits demandent un modèle plus fort que la lecture des chiffres
+const BRAWLER_MODEL = process.env.GEMINI_BRAWLER_MODEL || 'gemini-3.8-flash';
 const endpoint = (model) => `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
 const RESPONSE_SCHEMA = {
@@ -76,30 +78,36 @@ mets null si tu ne peux pas la lire.`;
 const BRAWLER_HINT = `\nbrawler et bannedBrawler doivent être un de ces noms, ou "Inconnu" si le portrait ne permet pas de trancher :
 ${require('./draft').ALL.join(', ')}.`;
 
-async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL, { maps } = {}) {
-  if (!GEMINI_API_KEY) {
-    throw new Error('GEMINI_API_KEY manquante dans les variables d\'environnement.');
-  }
+const BRAWLER_PROMPT = `Cette image est un écran de fin de partie Brawl Stars avec 6 colonnes (3 à gauche, 3 à droite).
+Identifie UNIQUEMENT le personnage illustré en haut de chaque colonne, de gauche à droite.
+Pour chaque colonne, commence par décrire ce que tu vois (silhouette, visage, coiffure ou casque, arme, couleurs),
+puis donne le nom. Le personnage peut porter un skin qui change ses couleurs : fie-toi d'abord à la silhouette,
+au visage et à l'arme. Ne confonds pas avec l'icône barrée sous la colonne (brawler banni).
+Ne devine pas d'après le pseudo. En cas de doute réel, réponds "Inconnu".`;
 
-  const base64Image = imageBuffer.toString('base64');
-
-  // Avec une liste de maps, le modèle indique aussi à laquelle correspond le nom lu (même traduit)
-  const mapHint = maps?.length
-    ? `\nmapMatch : l'entrée de cette liste qui correspond à la map affichée (le jeu peut l'afficher traduite), ou "none" : ${maps.join(', ')}.`
-    : '';
-  const schema = maps?.length
-    ? { ...RESPONSE_SCHEMA, properties: { ...RESPONSE_SCHEMA.properties, mapMatch: { type: 'string', enum: [...maps, 'none'] } }, required: [...RESPONSE_SCHEMA.required, 'mapMatch'] }
-    : RESPONSE_SCHEMA;
-
-  const body = {
-    contents: [
-      {
-        parts: [
-          { text: PROMPT + BRAWLER_HINT + mapHint },
-          { inline_data: { mime_type: mimeType, data: base64Image } }
-        ]
+const BRAWLER_SCHEMA = {
+  type: 'object',
+  properties: {
+    columns: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          description: { type: 'string' },
+          brawler: { type: 'string', enum: [...require('./draft').ALL, 'Inconnu'] }
+        },
+        required: ['description', 'brawler'],
+        propertyOrdering: ['description', 'brawler']
       }
-    ],
+    }
+  },
+  required: ['columns']
+};
+
+// Envoi à Gemini. Modèle surchargé (500/503) : on réessaie après 3 s puis 8 s.
+async function callGemini(model, prompt, image, schema) {
+  const body = {
+    contents: [{ parts: [{ text: prompt }, { inline_data: image }] }],
     generationConfig: {
       responseMimeType: 'application/json',
       responseSchema: schema,
@@ -109,7 +117,6 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     }
   };
 
-  // Modèle surchargé (500/503) : on réessaie après 3 s puis 8 s.
   let response;
   for (const delay of [3000, 8000, 0]) {
     response = await fetch(`${endpoint(model)}?key=${GEMINI_API_KEY}`, {
@@ -133,11 +140,40 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
     throw new Error('Réponse Gemini vide ou inattendue.');
   }
 
-  let parsed;
   try {
-    parsed = JSON.parse(text);
+    return JSON.parse(text);
   } catch (err) {
     throw new Error(`Impossible de parser le JSON renvoyé par Gemini: ${err.message}`);
+  }
+}
+
+async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEMINI_MODEL, { maps } = {}) {
+  if (!GEMINI_API_KEY) {
+    throw new Error('GEMINI_API_KEY manquante dans les variables d\'environnement.');
+  }
+
+  const image = { mime_type: mimeType, data: imageBuffer.toString('base64') };
+
+  // Avec une liste de maps, le modèle indique aussi à laquelle correspond le nom lu (même traduit)
+  const mapHint = maps?.length
+    ? `\nmapMatch : l'entrée de cette liste qui correspond à la map affichée (le jeu peut l'afficher traduite), ou "none" : ${maps.join(', ')}.`
+    : '';
+  const schema = maps?.length
+    ? { ...RESPONSE_SCHEMA, properties: { ...RESPONSE_SCHEMA.properties, mapMatch: { type: 'string', enum: [...maps, 'none'] } }, required: [...RESPONSE_SCHEMA.required, 'mapMatch'] }
+    : RESPONSE_SCHEMA;
+
+  // Les deux lectures partent en parallèle ; si celle des portraits échoue, on garde la première
+  const [parsed, portraits] = await Promise.all([
+    callGemini(model, PROMPT + BRAWLER_HINT + mapHint, image, schema),
+    callGemini(BRAWLER_MODEL, BRAWLER_PROMPT, image, BRAWLER_SCHEMA).catch((err) => {
+      console.warn('Lecture des brawlers impossible :', err.message);
+      return null;
+    })
+  ]);
+
+  // Les colonnes sont dans le même ordre (gauche à droite) des deux côtés
+  if (portraits?.columns?.length === 6 && parsed.players?.length === 6) {
+    parsed.players.forEach((player, i) => { player.brawler = portraits.columns[i].brawler; });
   }
 
   parsed.warnings = checkStats(parsed);
