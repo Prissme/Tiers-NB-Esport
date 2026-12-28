@@ -853,7 +853,7 @@ async function formatPLQueueDetails(queue) {
 
   const formatLine = (id, index, language) => {
     const profile = playersByDiscordId.get(id?.toString());
-    const eloRankInfo = getEloRankByRating(profile?.solo_elo);
+    const eloRankInfo = getEloRankByRating(profile?.solo_elo, profile?.honor_gate);
     const eloRankLabel = formatEloRankLabel(eloRankInfo) || (language === LANGUAGE_EN ? 'Unranked' : 'Unranked');
     const rankInfo = rankingByDiscordId.get(id?.toString());
     const rankLabel = rankInfo
@@ -1013,7 +1013,10 @@ function buildPLJoinReplyContent(joinResult) {
   }
 
   if (joinResult.blockedByDodgeLock) {
-    return `You are locked out of the queue (no-show or dodge). Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.`;
+    // Au-delà d'un an, c'est un bannissement définitif
+    return joinResult.lockRemainingMs > 365 * 24 * 60 * 60 * 1000
+      ? 'You are permanently banned from the Ascension To Heaven queue.'
+      : `You are locked out of the queue (no-show, dodge or sanction). Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.`;
   }
 
   if (joinResult.blockedByPendingMatch) {
@@ -1405,7 +1408,7 @@ async function handleNoShow(guildId, queue, { missing, confirmed }) {
       p_delta: ascension.RULES.honorNoShow,
       p_lock_minutes: ascension.RULES.noShowLockMin
     });
-    dodgeQueueLocks.set(player.discordId, Date.now() + ascension.RULES.noShowLockMin * 60 * 1000);
+    dodgeQueueLocks.set(player.discordId, Math.max(dodgeQueueLocks.get(player.discordId) || 0, Date.now() + ascension.RULES.noShowLockMin * 60 * 1000));
     if (error) warn(`Unable to apply no-show penalty to ${player.discordId}:`, error.message);
     performanceStores.playerStore.invalidatePlayer(player.discordId);
   }
@@ -4147,6 +4150,13 @@ async function syncMemberRankRole(guildContext, discordId, rating, options = {})
   }
 
   const { assignRankRole = true, removePlPlayerRole = false } = options;
+  let { honorGate } = options;
+  if (assignRankRole && honorGate === undefined) {
+    const { data, error } = await supabase.from('players').select('honor_gate').eq('discord_id', discordId).maybeSingle();
+    // En cas d'erreur, on ne touche pas aux rôles plutôt que de rendre un rang perdu
+    if (error) return warn('Unable to read Honor gate:', error.message);
+    honorGate = data?.honor_gate;
+  }
   const rankRoles = await ensureAscensionRoles(guildContext);
   const roleIds = [...rankRoles.values(), ...Object.values(ELO_RANK_ROLE_IDS)].filter(Boolean);
   const managedRoleIds = [...roleIds, ...(removePlPlayerRole ? [PL_PLAYER_ROLE_ID] : [])].filter(Boolean);
@@ -4159,7 +4169,7 @@ async function syncMemberRankRole(guildContext, discordId, rating, options = {})
     return;
   }
 
-  const targetRoleId = assignRankRole ? rankRoles.get(getRankRoleKeyByRating(rating)) : null;
+  const targetRoleId = assignRankRole ? rankRoles.get(getRankRoleKeyByRating(rating, honorGate)) : null;
   const rolesToRemove = managedRoleIds.filter((roleId) => roleId !== targetRoleId && member.roles.cache.has(roleId));
 
   if (rolesToRemove.length) {
@@ -4203,7 +4213,7 @@ async function syncAllRankRoles(guildContext) {
 
   const { data, error } = await supabase
     .from('players')
-    .select('discord_id,solo_elo,games_played,wins,losses,active')
+    .select('discord_id,solo_elo,honor_gate,games_played,wins,losses,active')
     .eq('active', true)
     .not('discord_id', 'is', null)
     .order('solo_elo', { ascending: false });
@@ -4227,7 +4237,8 @@ async function syncAllRankRoles(guildContext) {
 
     await syncMemberRankRole(guildContext, player.discord_id, normalizedElo, {
       assignRankRole: shouldHaveRankRole,
-      removePlPlayerRole: !shouldHaveRankRole
+      removePlPlayerRole: !shouldHaveRankRole,
+      honorGate: player.honor_gate
     });
     synced += 1;
   }
@@ -4373,7 +4384,7 @@ async function fetchPLLeaderboard(limit = 50, metric = 'ap') {
   const honorBoard = metric === 'honor';
   let query = supabase
     .from('players')
-    .select(honorBoard ? 'name,discord_id,honor,games_played,active' : 'name,discord_id,solo_elo,active')
+    .select(honorBoard ? 'name,discord_id,honor,games_played,active' : 'name,discord_id,solo_elo,honor_gate,active')
     .eq('active', true)
     .not('discord_id', 'is', null);
 
@@ -4673,7 +4684,7 @@ function formatPlayerList(team) {
   return team
     .map(
       (player, index) => {
-        const rankEmoji = formatEloRankEmoji(getEloRankByRating(player.soloElo));
+        const rankEmoji = formatEloRankEmoji(getEloRankByRating(player.soloElo, player.honorGate));
         return `${index + 1}. <@${player.discordId}>${rankEmoji ? ` ${rankEmoji}` : ''}`;
       }
     )
@@ -4773,7 +4784,7 @@ async function applyDodgePenalty(targetPlayer) {
   targetPlayer.soloElo = newRating;
   performanceStores.playerStore.invalidatePlayer(targetPlayer.discordId);
   const lockUntil = Date.now() + DODGE_QUEUE_LOCK_MS;
-  dodgeQueueLocks.set(targetPlayer.discordId, lockUntil);
+  dodgeQueueLocks.set(targetPlayer.discordId, Math.max(dodgeQueueLocks.get(targetPlayer.discordId) || 0, lockUntil));
   runInBackground('Heaven sync', syncHeaven);
 
   await sendLogMessage(
@@ -4962,8 +4973,8 @@ function buildMatchEmbed(state, resultSummary = null) {
 }
 
 async function sendRankUpNotification(player, oldRating, newRating) {
-  const oldRank = getEloRankByRating(oldRating);
-  const newRank = getEloRankByRating(newRating);
+  const oldRank = getEloRankByRating(oldRating, player?.honorGate);
+  const newRank = getEloRankByRating(newRating, player?.honorGate);
   if (!oldRank || !newRank || newRank.index >= oldRank.index) {
     return;
   }
@@ -5105,6 +5116,7 @@ function buildQueueEntry(member, playerRecord) {
     mu: typeof playerRecord.mm_mu === 'number' ? playerRecord.mm_mu : undefined,
     sigma: typeof playerRecord.mm_sigma === 'number' ? playerRecord.mm_sigma : undefined,
     honor: typeof playerRecord.honor === 'number' ? playerRecord.honor : ascension.RULES.honorStart,
+    honorGate: playerRecord.honor_gate,
     wins,
     losses,
     games,
@@ -5576,7 +5588,7 @@ async function handleSimpleLobbyJoin(message) {
 
   if (lockRemainingMs > 0) {
     await message.reply({
-      content: `🚫 You got 4 dodge votes: -20 AP and a 1h lock. Try again in ${formatDurationMinutes(lockRemainingMs)}.`,
+      content: `🚫 You are locked out of the queue. Try again in ${formatDurationMinutes(lockRemainingMs)}.`,
       allowedMentions: { repliedUser: false }
     });
     return;
@@ -5931,7 +5943,7 @@ async function buildCardPlayer(cardGuild, id, profiles) {
   return {
     name: member?.displayName || profile?.name || 'Player',
     avatarUrl: member?.displayAvatarURL({ extension: 'png', size: 128 }),
-    rank: getEloRankByRating(profile?.solo_elo).name
+    rank: getEloRankByRating(profile?.solo_elo, profile?.honor_gate).name
   };
 }
 
@@ -6006,13 +6018,13 @@ async function handleProfileCommand(message) {
     }
 
     const ap = Math.round(normalizeRating(player.solo_elo));
-    const rankInfo = getEloRankByRating(ap);
+    const rankInfo = getEloRankByRating(ap, player.honor_gate);
     const next = getNextEloRank(rankInfo);
     const floor = Math.max(0, rankInfo.min);
     // describeStreak renvoie du Markdown et des emojis, illisibles dans une image
     const { win_streak: winStreak = 0, lose_streak: loseStreak = 0 } = player;
     const streak = winStreak > 0 ? `${winStreak} W` : loseStreak > 0 ? `${loseStreak} L` : '-';
-    const goal = ascension.nextGoal(ap, player.honor ?? ascension.RULES.honorStart, next);
+    const goal = ascension.nextGoal(ap, player.honor ?? ascension.RULES.honorStart, next, player.honor_gate);
     const base = await buildCardPlayer(message.guild, targetId, new Map([[targetId, player]]));
     const profile = {
       ...base,
@@ -6073,7 +6085,7 @@ async function handleRanksCommand(message) {
   }
 
   const soloElo = normalizeRating(player.solo_elo);
-  const currentRank = getEloRankByRating(soloElo);
+  const currentRank = getEloRankByRating(soloElo, player.honor_gate);
   const nextRank = getNextEloRank(currentRank);
   const remaining = nextRank ? Math.max(0, Math.ceil(nextRank.min - soloElo)) : 0;
 
@@ -6083,7 +6095,8 @@ async function handleRanksCommand(message) {
     .reverse()
     .map((rank) => {
       const rankLabel = formatEloRankLabel(rank);
-      const reached = soloElo >= rank.min && !(rank.name === 'Heaven' && currentRank.name !== 'Heaven');
+      // Un rang n'est coché que s'il est réellement détenu (AP, Honneur et place)
+      const reached = rank.min === -Infinity || rank.min <= currentRank.min;
       const marker = reached ? '✅' : '⬜';
 
       if (rank.min === -Infinity) {
@@ -6100,7 +6113,7 @@ async function handleRanksCommand(message) {
     });
 
   const honor = player.honor ?? ascension.RULES.honorStart;
-  const goal = ascension.nextGoal(Math.round(soloElo), honor, nextRank);
+  const goal = ascension.nextGoal(Math.round(soloElo), honor, nextRank, player.honor_gate);
   const goalLine = `🎯 ${goal}`;
   const gateLine = `Your Honor: ${honor} · required: Eclipse 130, Summit 150, Heaven 170`;
 
@@ -6619,7 +6632,7 @@ async function handlePLLeaderboardCommand(message, args, metric = 'ap') {
       const page = pages[pageIndex] || [];
       const lines = page.map((player, index) => {
         const rank = pageIndex * PL_LEADERBOARD_PAGE_SIZE + index + 1;
-        const rankInfo = getEloRankByRating(player?.solo_elo);
+        const rankInfo = getEloRankByRating(player?.solo_elo, player?.honor_gate);
         const rankLabel = formatEloRankLabel(rankInfo);
         const trophy = rank <= 3 ? `${TROPHY_EMOJI} ` : '';
         const elo = Math.round(Number(player?.solo_elo || 0));
@@ -9353,7 +9366,7 @@ function computePlRatings(state, outcome) {
       const honorDelta = ascension.RULES.honorPlayed;
 
       const wanted = Math.max(0, oldAp + ascension.apDelta(oldAp, mu, won));
-      const { ap, gate } = ascension.applyGate(oldAp, wanted, honor + honorDelta);
+      const { ap, gate } = ascension.applyGate(oldAp, wanted, honor + honorDelta, player.honorGate);
       if (gate) shieldLogLines.push(`🔒 ${player.displayName} : ${gate.honor} Honor required to pass ${gate.ap} AP`);
 
       updates.push({
@@ -9373,16 +9386,16 @@ function computePlRatings(state, outcome) {
 
 const HEAVEN_SYNC_INTERVAL_MS = 10 * 60 * 1000;
 
-// Recalcule le seuil puis resynchronise tous les Summit et Heaven, pas seulement les joueurs du match
+// Recalcule le seuil puis resynchronise tous les joueurs à partir d'Eclipse (rangs soumis à l'Honneur)
 async function syncHeaven() {
   await refreshHeavenCutoff();
   if (!guild) return;
   const { data, error } = await supabase
-    .from('players').select('discord_id,solo_elo').eq('active', true).gte('solo_elo', 400)
+    .from('players').select('discord_id,solo_elo,honor_gate').eq('active', true).gte('solo_elo', 300)
     .not('discord_id', 'is', null);
   if (error) throw new Error(error.message);
   for (const player of data || []) {
-    await syncMemberRankRole(guild, player.discord_id, player.solo_elo);
+    await syncMemberRankRole(guild, player.discord_id, player.solo_elo, { honorGate: player.honor_gate });
   }
 }
 
@@ -9391,6 +9404,7 @@ async function refreshHeavenCutoff() {
   const { data, error } = await supabase
     .from('players').select('solo_elo').eq('active', true)
     .gte('solo_elo', ascension.RULES.heavenMinAp)
+    .gte('honor_gate', ascension.HONOR_GATES.length)
     .order('solo_elo', { ascending: false })
     .limit(ascension.RULES.heavenSlots);
   if (error) {
@@ -9398,6 +9412,35 @@ async function refreshHeavenCutoff() {
     return;
   }
   setHeavenCutoff(data?.length === ascension.RULES.heavenSlots ? data[data.length - 1].solo_elo : 0);
+}
+
+// Après un changement d'Honneur : cache, rôle et places Heaven
+async function applyHonorChange(discordId) {
+  performanceStores.playerStore.invalidatePlayer(discordId);
+  const { data, error } = await supabase.from('players')
+    .select('id,solo_elo,honor_gate,wins,losses,games_played').eq('discord_id', discordId).maybeSingle();
+  if (error || !data) return null;
+  await refreshHeavenCutoff();
+  if (guild) await syncMemberRankRole(guild, discordId, data.solo_elo, { honorGate: data.honor_gate });
+  return data;
+}
+
+// Sanction prononcée ou annulée : blocage de file, AP de saison et rôle
+async function applySanction(result) {
+  const id = result.discord_id;
+  const until = result.locked_until ? new Date(result.locked_until).getTime() : 0;
+  if (until > Date.now()) {
+    dodgeQueueLocks.set(id, until);
+    if (guild && isInPLQueue(guild.id, id)) await removePlayerFromPLQueue(id, guild);
+  } else {
+    dodgeQueueLocks.delete(id);
+  }
+  const player = await applyHonorChange(id);
+  if (player && (result.category === 'cheat' || result.status === 'lifted')) {
+    await upsertSeasonStatsForPlayer(player.id, {
+      wins: player.wins, losses: player.losses, games_played: player.games_played, solo_elo: player.solo_elo
+    }).catch((err) => warn('Unable to update season stats:', err?.message || err));
+  }
 }
 
 async function applyMatchOutcome(state, outcome, userId) {
@@ -9472,6 +9515,9 @@ async function applyMatchOutcome(state, outcome, userId) {
   if (crownChannel) {
     runInBackground('Crown prompt', () => crownChannel.send(ascensionUi.crownPrompt(state.matchId)));
   }
+  if (guild) {
+    runInBackground('Crown DMs', () => ascensionUi.sendCrownDMs(guild, state.matchId, lobby));
+  }
 
   if (reduced.length && crownChannel) {
     runInBackground('Repeat group notice', () => crownChannel.send({
@@ -9538,8 +9584,14 @@ async function applyMatchOutcome(state, outcome, userId) {
 async function handleInteraction(interaction) {
   if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
   if (await resultContest.handleInteraction(interaction)) return;
-  if ((interaction.isButton() || interaction.isStringSelectMenu()) && await ascensionUi.handleCrown(interaction, supabase, {
-    onHonorChange: (id) => id && performanceStores.playerStore.invalidatePlayer(id),
+  if ((interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) && await ascensionUi.handleCrown(interaction, supabase, {
+    onHonorChange: (id) => id && runInBackground('Honor change', () => applyHonorChange(id)),
+    onSanction: applySanction,
+    getGuild: () => guild,
+    sendDM: async (id, payload) => {
+      const user = await client.users.fetch(id);
+      await user.send(payload);
+    },
     isStaff: hasPLAdminAccess,
     postToStaff: async (payload) => {
       const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
@@ -9872,7 +9924,7 @@ async function handleInteraction(interaction) {
                 'After a match, post the end screen with stats in the match thread',
                 'The losing team has 5 minutes to contest the result',
                 'Give your 👑 or report a player with the buttons posted after the match',
-                'Honor: +3 when 2 players crown you in one match. Needed for Eclipse, Summit and Heaven'
+                'Honor: +1 for your first 👑 in a match, +3 from two. Needed to hold Eclipse, Summit and Heaven'
               ].join('\n')
             )
         ]

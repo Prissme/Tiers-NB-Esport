@@ -62,18 +62,19 @@ function apDelta(ap, mu, won) {
   return won ? Math.round(clamp(20 + gap, 10, 30)) : -Math.round(clamp(20 - gap, 10, 30));
 }
 
-function applyGate(oldAp, newAp, honor) {
-  const gate = HONOR_GATES.find((g) => oldAp < g.ap && newAp >= g.ap && honor < g.honor);
+// `unlocked` = nombre de paliers déjà ouverts (players.honor_gate, marge de 10 points comprise)
+function applyGate(oldAp, newAp, honor, unlocked = 0) {
+  const gate = HONOR_GATES.find((g, i) => i >= unlocked && oldAp < g.ap && newAp >= g.ap && honor < g.honor);
   return gate ? { ap: gate.ap - 1, gate } : { ap: newAp, gate: null };
 }
 
 // Ce qui manque pour le palier suivant : AP, Honneur ou les deux (texte affiché au joueur)
-function nextGoal(ap, honor, next) {
+function nextGoal(ap, honor, next, unlocked = 0) {
   if (!next) return 'Highest rank reached';
-  const gate = HONOR_GATES.find((g) => g.ap === next.min);
-  if (ap >= next.min) return `Reach the top ${RULES.heavenSlots} to enter ${next.name}`;
-  const missing = gate ? Math.max(0, gate.honor - honor) : 0;
-  if (!missing) return `${next.min - ap} AP to ${next.name}`;
+  const index = HONOR_GATES.findIndex((g) => g.ap === next.min);
+  const missing = index >= unlocked ? Math.max(0, HONOR_GATES[index].honor - honor) : 0;
+  // Assez d'AP : il manque soit de l'Honneur, soit une place dans le top
+  if (!missing) return ap >= next.min ? `Reach the top ${RULES.heavenSlots} to enter ${next.name}` : `${next.min - ap} AP to ${next.name}`;
   if (ap >= next.min - 1) return `${next.name} locked: ${missing} more Honor needed`;
   return `${next.min - ap} AP and ${missing} Honor to ${next.name}`;
 }
