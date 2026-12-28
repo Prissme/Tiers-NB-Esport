@@ -14,7 +14,7 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 // Frein aux smurfs : un compte Discord tout neuf ne peut pas s'inscrire
 const MIN_ACCOUNT_DAYS = Number(process.env.MIN_ACCOUNT_DAYS || 30);
 // Ancienneté sur le serveur avant de pouvoir s'inscrire
-const MIN_SERVER_DAYS = Number(process.env.MIN_SERVER_DAYS || 3);
+const MIN_SERVER_DAYS = Number(process.env.MIN_SERVER_DAYS ?? 0);
 const NO_TAG = '❌ Your player tag (#...) must be visible on the screenshot. Send your full profile screen.';
 const pending = new Map(); // id Discord -> profil lu, en attente de confirmation
 
