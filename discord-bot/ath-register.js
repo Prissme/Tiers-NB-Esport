@@ -5,7 +5,7 @@ const { ActionRowBuilder, ApplicationCommandOptionType, ButtonBuilder, ButtonSty
 
 const { looseKey } = require('./match-result');
 
-const NAME_PATTERN = /^ATH\s+\S/i; // compte dédié, renommé « ATH <pseudo> »
+const NAME_PATTERN = /^ATH\s*\|?\s*\S/i; // compte dédié, renommé « ATH <pseudo> »
 const BAD_NAME = '❌ Create a new in-game account named **ATH <your name>** (the bot uses this name to recognise you on end screens), then run /register with its profile.';
 const TAKEN_NAME = '❌ Another player already uses this name. Pick a different one, rename the account and run /register again.';
 const ROLE_NAME = 'ATH Player';
