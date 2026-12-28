@@ -97,52 +97,102 @@ async function runDraft(channel, players) {
   return teams;
 }
 
-// Bouton posté après un match ; l'identifiant du match suffit, donc il survit aux redémarrages
+const REASONS = { toxic: 'Insults or toxicity', quit: 'Left or stopped playing', sabotage: 'Played to lose', cheat: 'Cheating' };
+const DAY_MS = 24 * 60 * 60 * 1000;
+const button = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
+const menu = (id, options) => new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(id).addOptions(options));
+
+// Boutons postés après un match ; l'identifiant du match suffit, donc ils survivent aux redémarrages
 function crownPrompt(matchId) {
   return {
-    content: `Match #${matchId} is over: give your 👑 to the teammate who led the team best.`,
-    components: [new ActionRowBuilder().addComponents(new ButtonBuilder()
-      .setCustomId(`asc:crown:${matchId}`).setLabel('Give my 👑').setStyle(ButtonStyle.Success))]
+    content: `Match #${matchId} is over. Give your 👑 to whoever led best or played fairest, teammate or opponent. Two 👑 in the same match = +3 Honor.`,
+    components: [new ActionRowBuilder().addComponents(
+      button(`asc:crown:${matchId}`, 'Give my 👑', ButtonStyle.Success),
+      button(`asc:report:${matchId}`, 'Report a player', ButtonStyle.Secondary))]
   };
 }
 
-async function handleCrown(interaction, supabase, onHonorChange) {
+async function handleStaffDecision(interaction, supabase, { isStaff, onHonorChange }, action, reportId) {
+  const say = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+  if (!isStaff(interaction)) return say('Staff only.');
+  await interaction.deferUpdate();
+  const { data: result, error } = await supabase.rpc('resolve_report', {
+    p_id: Number(reportId), p_staff: interaction.user.id, p_confirm: action === 'ok'
+  });
+  const private_ = (content) => interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+  if (error) return private_('❌ Unable to save the decision.');
+  if (result === 'own_match') return private_('You played this match: ask another staff member.');
+  if (result === 'closed') return private_('This report is already closed.');
+  if (result === 'confirmed') onHonorChange?.();
+  const label = { confirmed: '✅ Confirmed: -15 Honor', rejected: '❌ Rejected', duplicate: '✅ Confirmed (already sanctioned for this match)' }[result];
+  return interaction.editReply({ content: `${interaction.message.content}\n${label} by <@${interaction.user.id}>`, components: [], allowedMentions: { parse: [] } });
+}
+
+async function handleCrown(interaction, supabase, hooks) {
   if (!interaction.customId?.startsWith('asc:')) return false;
-  const [, action, matchId] = interaction.customId.split(':');
+  const [, action, matchId, targetId] = interaction.customId.split(':');
+  if (action === 'ok' || action === 'no') {
+    await handleStaffDecision(interaction, supabase, hooks, action, matchId);
+    return true;
+  }
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const answer = async (content, components = []) => {
+    await interaction.editReply({ content, components, allowedMentions: { parse: [] } });
+    return true;
+  };
 
   const { data: match, error } = await supabase
-    .from('matches').select('team1_ids,team2_ids,status').eq('id', matchId).single();
-  if (error || match?.status !== 'completed') {
-    await interaction.editReply('Match not found.');
-    return true;
-  }
+    .from('matches').select('team1_ids,team2_ids,status,completed_at').eq('id', matchId).single();
+  if (error || match?.status !== 'completed') return answer('Match not found.');
   const team = [match.team1_ids, match.team2_ids].find((ids) => ids?.includes(interaction.user.id));
-  if (!team) {
-    await interaction.editReply("You didn't play this match.");
-    return true;
+  if (!team) return answer("You didn't play this match.");
+  if (Date.now() - Date.parse(match.completed_at) > DAY_MS) return answer('This match is more than 24 hours old.');
+
+  if (action === 'crown' || action === 'report') {
+    const others = [...match.team1_ids, ...match.team2_ids].filter((id) => id !== interaction.user.id);
+    const members = await Promise.all(others.map((id) => interaction.guild.members.fetch(id).catch(() => null)));
+    const options = others.map((id, i) => ({
+      label: (members[i]?.displayName || id).slice(0, 100),
+      description: team.includes(id) ? 'Your team' : 'Opponent',
+      value: id
+    }));
+    return action === 'crown'
+      ? answer('Who deserves your 👑?', [menu(`asc:give:${matchId}`, options)])
+      : answer('Who do you want to report? False reports are sanctioned.', [menu(`asc:who:${matchId}`, options)]);
   }
 
-  if (action === 'crown') {
-    const mates = team.filter((id) => id !== interaction.user.id);
-    const members = await Promise.all(mates.map((id) => interaction.guild.members.fetch(id).catch(() => null)));
-    await interaction.editReply({
-      content: 'Who deserves your 👑?',
-      components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder()
-        .setCustomId(`asc:give:${matchId}`)
-        .addOptions(mates.map((id, i) => ({ label: (members[i]?.displayName || id).slice(0, 100), value: id }))))]
+  if (action === 'who') {
+    return answer('What happened?', [menu(`asc:why:${matchId}:${interaction.values[0]}`,
+      Object.entries(REASONS).map(([value, label]) => ({ value, label })))]);
+  }
+
+  if (action === 'why') {
+    const reason = REASONS[interaction.values[0]];
+    const players = [...match.team1_ids, ...match.team2_ids];
+    if (!reason || !players.includes(targetId) || targetId === interaction.user.id) return answer('Invalid report.');
+    const { data: report, error: insertError } = await supabase.from('ascension_reports')
+      .insert({ match_id: Number(matchId), reporter_id: interaction.user.id, reported_id: targetId, reason })
+      .select('id').single();
+    if (insertError) return answer(insertError.code === '23505' ? 'You already reported someone for this match.' : '❌ Unable to save your report.');
+    await hooks.postToStaff({
+      content: `🚩 Report #${report.id}, match #${matchId}: <@${targetId}> (${reason}), reported by <@${interaction.user.id}>. Ask for proof before confirming.`,
+      components: [new ActionRowBuilder().addComponents(
+        button(`asc:ok:${report.id}`, 'Confirm (-15 Honor)', ButtonStyle.Danger),
+        button(`asc:no:${report.id}`, 'Reject', ButtonStyle.Secondary))],
+      allowedMentions: { parse: [] }
     });
-    return true;
+    return answer('🚩 Sent to the staff. Keep your proof ready.');
   }
 
+  if (action !== 'give') return answer('Unknown action.');
   const { data: points, error: rpcError } = await supabase.rpc('give_crown', {
     p_match_id: Number(matchId), p_giver: interaction.user.id, p_receiver: interaction.values[0]
   });
-  if (!rpcError && points >= 0) onHonorChange?.(interaction.values[0]);
-  await interaction.editReply(rpcError
-    ? '❌ Unable to save your 👑.'
-    : points < 0 ? 'You already gave your 👑 for this match.' : '👑 Sent! Your teammate gets +1 Honor.');
-  return true;
+  if (rpcError) return answer('❌ Unable to save your 👑.');
+  if (points === -1) return answer('You already gave your 👑 for this match.');
+  if (points < 0) return answer('This 👑 cannot be given.');
+  if (points > 0) hooks.onHonorChange?.(interaction.values[0]);
+  return answer('👑 Sent!');
 }
 
 module.exports = { runReadyCheck, runDraft, crownPrompt, handleCrown };

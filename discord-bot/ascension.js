@@ -3,8 +3,8 @@
 
 const RULES = {
   honorStart: 100, honorMax: 200,
-  honorPlayed: 1, honorDodge: -20,
-  honorNoShow: -5, readyMs: 60_000,
+  honorPlayed: 0, honorDodge: -20,
+  honorNoShow: -10, noShowLockMin: 15, readyMs: 60_000,
   captainMinHonor: 80,
   dodgeApPenalty: 20,
   heavenSlots: 5, heavenMinAp: 500,
@@ -12,7 +12,7 @@ const RULES = {
 };
 
 // Paliers d'AP : on ne franchit pas le palier sans l'Honneur demandé
-const HONOR_GATES = [{ ap: 300, honor: 120 }, { ap: 400, honor: 130 }];
+const HONOR_GATES = [{ ap: 300, honor: 130 }, { ap: 400, honor: 150 }, { ap: 500, honor: 170 }];
 
 const MU = 25;
 const SIGMA = 25 / 3;

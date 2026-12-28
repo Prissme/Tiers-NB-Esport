@@ -1,5 +1,5 @@
 """Carte animée de la file Ascension To Heaven : python3 render_queue.py in.json out.gif"""
-import json, math, os, random, sys, tempfile
+import glob, json, math, os, random, sys, tempfile
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 W, H, FRAMES, SCALE = 1200, 760, 18, 0.75
@@ -9,6 +9,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SEKUYA = os.path.join(HERE, 'Sekuya-Regular.ttf')
 MARCELLUS = os.path.join(HERE, 'Marcellus-Regular.ttf')
 FALLBACK = ['/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
+# Chinois, japonais, coréen (paquet font-noto-cjk)
+CJK = sorted(glob.glob('/usr/share/fonts/**/NotoSansCJK*Bold*', recursive=True) + glob.glob('/usr/share/fonts/**/NotoSansCJK*', recursive=True))
 RANKS = {'Abyss': (178, 140, 255), 'Ruins': (222, 182, 148), 'Citadel': (122, 180, 255),
          'Eclipse': (255, 152, 120), 'Summit': (110, 232, 220), 'Heaven': (255, 214, 92)}
 
@@ -17,6 +19,8 @@ def font(size, text=''):
     paths = [SEKUYA] + FALLBACK
     if any(ord(c) > 0x24F and c not in '’“”…' for c in text):
         paths = FALLBACK + [SEKUYA]
+    if any('\u2e80' <= c <= '\u9fff' or '\uac00' <= c <= '\ud7af' or '\uf900' <= c <= '\ufaff' or '\uff00' <= c <= '\uffef' for c in text):
+        paths = CJK + paths
     for p in paths:
         try:
             return ImageFont.truetype(p, size)

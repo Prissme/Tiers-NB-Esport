@@ -80,7 +80,6 @@ const {
   DEFAULT_ELO,
   ELO_DIVISOR,
   TIER_SYNC_INTERVAL_MS,
-  WORST_PLAYER_ROLE_SYNC_INTERVAL_MS,
   MIN_VOTES_TO_RESOLVE,
   MAP_CHOICES_COUNT,
   DODGE_VOTES_REQUIRED,
@@ -110,7 +109,6 @@ const {
   LOG_CHANNEL_ID,
   PING_ROLE_ID,
   UNKNOWN_PING_ROLE_NAME,
-  WORST_PLAYER_ROLE_NAME,
   PL_ADMIN_ROLE_ID,
   SECONDARY_PL_ADMIN_ROLE_ID,
   PL_PLAYER_ROLE_ID,
@@ -438,7 +436,7 @@ let matchChannel = null;
 let logChannel = null;
 let plQueueChannel = null;
 let tierSyncInterval = null;
-let worstPlayerRoleInterval = null;
+let heavenSyncInterval = null;
 let botStarted = false;
 let supportsShieldColumns = true;
 
@@ -451,6 +449,14 @@ const { renderRanksPathPng } = require('./ranks-path');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const { verifyScreen } = require('./match-result');
+const { createContest } = require('./result-contest');
+const resultContest = createContest({
+  getMatch: (matchId) => activeMatches.get(matchId),
+  persist: (state) => persistMatch(state),
+  apply: (state, claim) => applyClaim(state, claim),
+  log: (content) => sendLogMessage(content),
+  onError: (...args) => errorLog(...args)
+});
 const { serializeMatch, reviveMatch } = require('./match-persistence');
 const { createHash } = require('crypto');
 const { MAP_POOL } = require('./maps');
@@ -1004,7 +1010,7 @@ function buildPLJoinReplyContent(joinResult) {
   }
 
   if (joinResult.blockedByDodgeLock) {
-    return `4 dodge votes: -20 AP and 1h lock. Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.`;
+    return `You are locked out of the queue (no-show or dodge). Try again in ${formatDurationMinutes(joinResult.lockRemainingMs)}.`;
   }
 
   if (joinResult.blockedByPendingMatch) {
@@ -1167,6 +1173,9 @@ async function handlePLMatchTimeout(messageId) {
     }
 
     const matchState = [...activeMatches.values()].find((state) => state.messageId === messageId);
+    if (matchState?.claim) {
+      return;
+    }
     const runtimeState =
       !matchState && matchInfo?.players
         ? {
@@ -1350,8 +1359,12 @@ async function handleNoShow(guildId, queue, { missing, confirmed }) {
   getPLQueue(guildId).unshift(...confirmed.map((p) => p.discordId));
 
   for (const player of missing) {
-    const honor = Math.max(0, player.honor + ascension.RULES.honorNoShow);
-    const { error } = await supabase.from('players').update({ honor }).eq('id', player.playerId);
+    const { error } = await supabase.rpc('adjust_honor', {
+      p_discord_id: player.discordId,
+      p_delta: ascension.RULES.honorNoShow,
+      p_lock_minutes: ascension.RULES.noShowLockMin
+    });
+    dodgeQueueLocks.set(player.discordId, Date.now() + ascension.RULES.noShowLockMin * 60 * 1000);
     if (error) warn(`Unable to apply no-show penalty to ${player.discordId}:`, error.message);
     performanceStores.playerStore.invalidatePlayer(player.discordId);
   }
@@ -1423,6 +1436,7 @@ async function restorePLState() {
         const state = reviveMatch(saved);
         state.screenHash = matchInfo.players.screenHash || null;
         activeMatches.set(state.matchId, state);
+        resultContest.arm(state, { restored: true });
       }
       if (remaining != null && remaining > 0) {
         schedulePLTimeout(matchInfo.message_id, remaining);
@@ -4702,18 +4716,24 @@ async function applyDodgePenalty(targetPlayer) {
 
   const { error } = await supabase
     .from('players')
-    .update({ solo_elo: newRating, honor, locked_until: new Date(Date.now() + DODGE_QUEUE_LOCK_MS).toISOString() })
+    .update({ solo_elo: newRating, locked_until: new Date(Date.now() + DODGE_QUEUE_LOCK_MS).toISOString() })
     .eq('id', targetPlayer.playerId);
 
   if (error) {
     throw new Error(`Unable to apply dodge penalty to ${targetPlayer.playerId}: ${error.message}`);
   }
 
+  const { error: honorError } = await supabase.rpc('adjust_honor', {
+    p_discord_id: targetPlayer.discordId, p_delta: ascension.RULES.honorDodge
+  });
+  if (honorError) warn('Unable to apply dodge Honor penalty:', honorError.message);
+
   targetPlayer.honor = honor;
   targetPlayer.soloElo = newRating;
   performanceStores.playerStore.invalidatePlayer(targetPlayer.discordId);
   const lockUntil = Date.now() + DODGE_QUEUE_LOCK_MS;
   dodgeQueueLocks.set(targetPlayer.discordId, lockUntil);
+  runInBackground('Heaven sync', syncHeaven);
 
   await sendLogMessage(
     localizeText(
@@ -4970,87 +4990,6 @@ async function fetchPlayerByDiscordId(discordId, options = {}) {
   return performanceStores.playerStore.getPlayerByDiscordId(discordId, options);
 }
 
-
-async function getLowestEloPlayer() {
-  const snapshot = await performanceStores.playerStore.getRankingSnapshot({ includeInactive: false });
-  if (!snapshot.rankedPlayers.length) {
-    return null;
-  }
-
-  const lowest = snapshot.rankedPlayers[snapshot.rankedPlayers.length - 1];
-  if (!lowest?.discord_id) {
-    return null;
-  }
-
-  return fetchPlayerByDiscordId(lowest.discord_id);
-}
-
-async function ensureWorstPlayerRole(guildContext) {
-  if (!guildContext?.roles) {
-    return null;
-  }
-
-  const roleByName = guildContext.roles.cache.find((entry) => entry.name === WORST_PLAYER_ROLE_NAME);
-  if (roleByName) {
-    return roleByName;
-  }
-
-  try {
-    return await guildContext.roles.create({
-      name: WORST_PLAYER_ROLE_NAME,
-      mentionable: true,
-      reason: 'Automatic role for lowest AP player'
-    });
-  } catch (err) {
-    warn('Unable to create worst player role:', err?.message || err);
-    return null;
-  }
-}
-
-async function syncWorstPlayerRole(guildContext) {
-  if (!plRolesEnabled) {
-    return;
-  }
-  if (!guildContext?.members || !guildContext.roles) {
-    return;
-  }
-
-  const role = await ensureWorstPlayerRole(guildContext);
-  if (!role) {
-    return;
-  }
-
-  let lowestPlayer;
-  try {
-    lowestPlayer = await getLowestEloPlayer();
-  } catch (err) {
-    warn('Unable to sync worst player role:', err?.message || err);
-    return;
-  }
-
-  if (!lowestPlayer?.discord_id) {
-    return;
-  }
-
-  const lowestDiscordId = String(lowestPlayer.discord_id);
-  const membersWithRole = await guildContext.members.fetch({ withPresences: false }).catch(() => null);
-  if (membersWithRole) {
-    for (const member of membersWithRole.values()) {
-      if (member.roles.cache.has(role.id) && member.id !== lowestDiscordId) {
-        await member.roles.remove(role, 'Role reassigned to current lowest AP player').catch(() => null);
-      }
-    }
-  }
-
-  const targetMember = await performanceStores.memberStore.fetchMember(guildContext, lowestDiscordId);
-  if (!targetMember) {
-    return;
-  }
-
-  if (!targetMember.roles.cache.has(role.id)) {
-    await targetMember.roles.add(role, 'Assigned to current lowest AP player').catch(() => null);
-  }
-}
 
 async function getOrCreatePlayer(discordId, displayName) {
   const existing = await fetchPlayerByDiscordId(discordId);
@@ -6068,52 +6007,6 @@ async function handleProfileCommand(message) {
 }
 
 
-async function handleLastCommand(message) {
-  await syncWorstPlayerRole(message.guild).catch(() => null);
-
-  let player;
-  try {
-    player = await getLowestEloPlayer();
-  } catch (err) {
-    errorLog('Failed to fetch lowest Elo player:', err);
-    await message.reply({
-      content: localizeText({
-        fr: 'Erreur lors de la récupération du dernier joueur.',
-        en: 'Error while fetching lowest AP player.'
-      }),
-      allowedMentions: { repliedUser: false }
-    });
-    return;
-  }
-
-  if (!player?.discord_id) {
-    await message.reply({
-      content: localizeText({
-        fr: 'Aucun joueur actif trouvé.',
-        en: 'No active player found.'
-      }),
-      allowedMentions: { repliedUser: false }
-    });
-    return;
-  }
-
-  const elo = Math.round(normalizeRating(player.solo_elo));
-  await message.reply({
-    content: localizeText(
-      {
-        fr: '📉 Dernier joueur Ascension To Heaven: <@{discordId}> avec **{elo} AP**. Rôle **{roleName}** synchronisé toutes les 10 minutes.',
-        en: '📉 Lowest Ascension To Heaven player: <@{discordId}> with **{elo} AP**. **{roleName}** role is synced every 10 minutes.'
-      },
-      {
-        discordId: player.discord_id,
-        elo,
-        roleName: WORST_PLAYER_ROLE_NAME
-      }
-    ),
-    allowedMentions: { repliedUser: false, users: [player.discord_id] }
-  });
-}
-
 async function handleRanksCommand(message) {
   const targetId = message.author.id;
 
@@ -6148,11 +6041,13 @@ async function handleRanksCommand(message) {
   const nextRank = getNextEloRank(currentRank);
   const remaining = nextRank ? Math.max(0, Math.ceil(nextRank.min - soloElo)) : 0;
 
+  // 500 AP ou plus sans être dans le top 5 : il ne manque pas des AP mais une place
+  const waitingForSlot = Boolean(nextRank) && soloElo >= nextRank.min;
   const progressionLines = ELO_RANKS.slice()
     .reverse()
     .map((rank) => {
       const rankLabel = formatEloRankLabel(rank);
-      const reached = soloElo >= rank.min;
+      const reached = soloElo >= rank.min && !(rank.name === 'Heaven' && currentRank.name !== 'Heaven');
       const marker = reached ? '✅' : '⬜';
 
       if (rank.min === -Infinity) {
@@ -6168,7 +6063,9 @@ async function handleRanksCommand(message) {
       })}`;
     });
 
-  const goalLine = nextRank
+  const goalLine = waitingForSlot
+    ? `🎯 Reach the top ${ascension.RULES.heavenSlots} to enter Heaven`
+    : nextRank
     ? localizeText(
         {
           fr: '🎯 Prochain palier : {rank} ({remaining} AP restants)',
@@ -6180,13 +6077,14 @@ async function handleRanksCommand(message) {
         fr: '🏆 Tu es déjà au rang max (Heaven).',
         en: '🏆 You are already at the top rank (Heaven).'
       });
+  const gateLine = 'Honor required: Eclipse 130 · Summit 150 · Heaven 170';
 
   // Carte du chemin : les 6 zones du bas (Abyss) vers le haut (Heaven), avec le rang actuel.
   // Texte de l'image toujours en anglais, comme les autres overlays.
   const bottomUpRanks = ELO_RANKS.slice().reverse();
   const rankRangeLabel = (rank, next) => {
     if (!next) {
-      return `${rank.min}+ AP`;
+      return `Top ${ascension.RULES.heavenSlots} · ${rank.min}+`;
     }
     if (rank.min === -Infinity) {
       return `< ${next.min} AP`;
@@ -6206,7 +6104,9 @@ async function handleRanksCommand(message) {
       title: 'ASCENSION TO HEAVEN',
       subtitle: `Your AP: ${Math.round(soloElo)}`,
       here: 'YOU ARE HERE',
-      footer: nextRank ? `Next rank: ${nextRank.name} (${remaining} AP to go)` : 'Top rank reached: Heaven'
+      footer: waitingForSlot
+        ? `Reach the top ${ascension.RULES.heavenSlots} to enter Heaven`
+        : nextRank ? `Next rank: ${nextRank.name} (${remaining} AP to go)` : 'Top rank reached: Heaven'
     });
   } catch (err) {
     errorLog('Failed to render ranks path:', err);
@@ -6230,7 +6130,7 @@ async function handleRanksCommand(message) {
 
     const embed = new EmbedBuilder()
       .setTitle(localizeText({ fr: 'Rangs Ascension To Heaven', en: 'Ascension To Heaven ranks' }))
-      .setDescription(goalLine)
+      .setDescription(`${goalLine}\n${gateLine}`)
       .addFields(
         {
           name: localizeText({ fr: 'Ton AP', en: 'Your AP' }),
@@ -9440,6 +9340,21 @@ function computePlRatings(state, outcome) {
   return { updates, changes, shieldLogLines };
 }
 
+const HEAVEN_SYNC_INTERVAL_MS = 10 * 60 * 1000;
+
+// Recalcule le seuil puis resynchronise tous les Summit et Heaven, pas seulement les joueurs du match
+async function syncHeaven() {
+  await refreshHeavenCutoff();
+  if (!guild) return;
+  const { data, error } = await supabase
+    .from('players').select('discord_id,solo_elo').eq('active', true).gte('solo_elo', 400)
+    .not('discord_id', 'is', null);
+  if (error) throw new Error(error.message);
+  for (const player of data || []) {
+    await syncMemberRankRole(guild, player.discord_id, player.solo_elo);
+  }
+}
+
 // Recalcule le seuil Heaven (AP du 5e joueur)
 async function refreshHeavenCutoff() {
   const { data, error } = await supabase
@@ -9530,6 +9445,7 @@ async function applyMatchOutcome(state, outcome, userId) {
       await Promise.all(
         changes.map((change) => syncMemberRankRole(guild, change.player.discordId, change.newRating))
       );
+      await syncHeaven();
     });
   }
 
@@ -9556,7 +9472,15 @@ async function applyMatchOutcome(state, outcome, userId) {
 
 async function handleInteraction(interaction) {
   if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
-  if ((interaction.isButton() || interaction.isStringSelectMenu()) && await ascensionUi.handleCrown(interaction, supabase, (id) => performanceStores.playerStore.invalidatePlayer(id))) return;
+  if (await resultContest.handleInteraction(interaction)) return;
+  if ((interaction.isButton() || interaction.isStringSelectMenu()) && await ascensionUi.handleCrown(interaction, supabase, {
+    onHonorChange: (id) => id && performanceStores.playerStore.invalidatePlayer(id),
+    isStaff: hasPLAdminAccess,
+    postToStaff: async (payload) => {
+      const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
+      await channel.send(payload);
+    }
+  })) return;
   if (interaction.isButton() && Object.values(TOP100_BUTTON_IDS).includes(interaction.customId)) {
     await handleTop100Button(interaction);
     return;
@@ -9871,17 +9795,19 @@ async function handleInteraction(interaction) {
             .setColor(0x2563eb)
             .setDescription(
               [
+                '`/register` — Register before your first match',
                 '`!join` — Join the Ascension To Heaven queue',
-                '`!join 2` — Join queue 2 (fallback)',
                 '`!leave` — Leave the Ascension To Heaven queue',
-                '`!aplb` — AP leaderboard',
+                '`!lb` / `!aplb` — AP leaderboard',
                 '`!honorlb` — Honor leaderboard',
                 '`!queue` / `!file` — View queue status',
-                '`!lb` / `!leaderboard` — Ascension To Heaven leaderboard',
                 '`!profile [@player]` — View a player profile',
                 '`!ranks` — View ranks',
                 '`!maps` — View maps',
-                'After a match, post the end screen with stats in the match thread'
+                'After a match, post the end screen with stats in the match thread',
+                'The losing team has 5 minutes to contest the result',
+                'Give your 👑 or report a player with the buttons posted after the match',
+                'Honor: +3 when 2 players crown you in one match. Needed for Eclipse, Summit and Heaven'
               ].join('\n')
             )
         ]
@@ -11210,27 +11136,14 @@ async function onReady(readyClient) {
     syncTiersWithRoles().catch((err) => errorLog('Tier sync failed:', err));
   }, TIER_SYNC_INTERVAL_MS);
 
-  // Sync worst player role — timeout 15s pour ne jamais bloquer le démarrage
-  log('[onReady] Démarrage syncWorstPlayerRole...');
-  await Promise.race([
-    syncWorstPlayerRole(guild).catch((err) =>
-      warn('Initial worst player role sync failed:', err?.message || err)
-    ),
-    new Promise((resolve) => setTimeout(() => {
-      warn('[onReady] syncWorstPlayerRole timeout (15s) — poursuite du démarrage.');
-      resolve();
-    }, 15_000))
-  ]);
-  log('[onReady] syncWorstPlayerRole terminé.');
-
-  if (worstPlayerRoleInterval) {
-    clearInterval(worstPlayerRoleInterval);
+  // Heaven = 5 places : on retire le rôle à ceux qui sortent du top 5
+  if (heavenSyncInterval) {
+    clearInterval(heavenSyncInterval);
   }
-  worstPlayerRoleInterval = setInterval(() => {
-    syncWorstPlayerRole(guild).catch((err) =>
-      warn('Worst player role sync failed:', err?.message || err)
-    );
-  }, WORST_PLAYER_ROLE_SYNC_INTERVAL_MS);
+  heavenSyncInterval = setInterval(() => {
+    supabase.rpc('drift_honor').then(({ error }) => error && warn('Honor drift failed:', error.message));
+    syncHeaven().catch((err) => warn('Heaven sync failed:', err?.message || err));
+  }, HEAVEN_SYNC_INTERVAL_MS);
 
   // Restauration de l'état PL — timeout 20s pour ne jamais bloquer
   log('[onReady] Démarrage restorePLState...');
@@ -11245,7 +11158,7 @@ async function onReady(readyClient) {
   ]);
   log('[onReady] restorePLState terminé.');
 
-  // Petite pause tampon : syncWorstPlayerRole / restorePLState peuvent encore tourner
+  // Petite pause tampon : restorePLState peut encore tourner
   // en tâche de fond après leur timeout (le timeout arrête d'attendre, pas le travail
   // lui-même). On laisse un peu de marge avant de solliciter Supabase pour les
   // leaderboards, pour éviter une rafale réseau concurrente au démarrage.
@@ -11390,8 +11303,8 @@ async function handleMessage(message) {
   }
 
   if (!message.guild || message.guild.id !== DISCORD_GUILD_ID) {
-    if (content.startsWith('!')) {
-      await message.channel.send('PTV ON TOP :) @everyone');
+    if (!message.guild && content.startsWith('!')) {
+      await message.channel.send('Commands only work on the LFN server.');
     }
     return;
   }
@@ -11573,6 +11486,9 @@ const screenReadings = new Set();
 async function handleScreenshot(message, state) {
   const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
   if (!state.participants.has(message.author.id) && !hasPLAdminAccess(message)) return;
+  if (state.claim) {
+    return reply(state.claim.disputedBy ? 'This result is contested: the staff will decide.' : 'A result is already waiting: use the Contest button if it is wrong.');
+  }
 
   const image = message.attachments.find((a) => a.contentType?.startsWith('image/'));
   if (!image) return reply('Attach the end-of-game screenshot.');
@@ -11605,12 +11521,9 @@ async function handleScreenshot(message, state) {
       });
     }
 
+    if (state.claim || state.resolved) return await thinking.edit('This match already has a verified result.');
     state.screenHash = hash;
-    await persistMatch(state);
-    await thinking.edit(`✅ Screenshot verified: ${winner === 'blue' ? '🔵 Blue' : '🔴 Red'} wins.`);
-    if (await resolveFromScreen(state, winner, message.author.id, reply)) {
-      runInBackground('Match ratings', () => publishMatchRatings(state, screen, assigned, winner));
-    }
+    await thinking.edit(await resultContest.open(state, { winner, userId: message.author.id, screen, assigned }));
   } catch (err) {
     errorLog('Screenshot check failed:', err?.message || err);
     const text = '❌ The check failed, send the screenshot again in a minute.';
@@ -11637,6 +11550,16 @@ async function publishMatchRatings(state, screen, assigned, winner) {
     `${i === 0 ? '🏅' : '▫️'} **${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler}) ${p.kills ?? '?'}/${p.deaths ?? '?'}`);
   const note = rated[0].provisional ? '\n_Provisional ratings: still learning this game mode._' : '';
   await channel.send({ content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } });
+}
+
+// Fin du délai de contestation sans opposition
+async function applyClaim(state, claim) {
+  const channel = client.channels.cache.get(state.threadId || state.channelId)
+    || (await client.channels.fetch(state.threadId || state.channelId).catch(() => null));
+  const reply = async (content) => { await channel?.send({ content, allowedMentions: { parse: [] } }); };
+  if (await resolveFromScreen(state, claim.winner, claim.userId, reply)) {
+    runInBackground('Match ratings', () => publishMatchRatings(state, claim.screen, claim.assigned, claim.winner));
+  }
 }
 
 // Applique un résultat une seule fois (le timeout partage le même verrou)
