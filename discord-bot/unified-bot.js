@@ -5971,12 +5971,7 @@ async function handleProfileCommand(message) {
     // describeStreak renvoie du Markdown et des emojis, illisibles dans une image
     const { win_streak: winStreak = 0, lose_streak: loseStreak = 0 } = player;
     const streak = winStreak > 0 ? `${winStreak} W` : loseStreak > 0 ? `${loseStreak} L` : '-';
-    let goal = 'Highest rank reached';
-    if (next) {
-      goal = ap >= next.min
-        ? `Reach the top ${ascension.RULES.heavenSlots} to enter ${next.name}`
-        : `${next.min - ap} AP to ${next.name}`;
-    }
+    const goal = ascension.nextGoal(ap, player.honor ?? ascension.RULES.honorStart, next);
     const base = await buildCardPlayer(message.guild, targetId, new Map([[targetId, player]]));
     const profile = {
       ...base,
@@ -6063,21 +6058,10 @@ async function handleRanksCommand(message) {
       })}`;
     });
 
-  const goalLine = waitingForSlot
-    ? `🎯 Reach the top ${ascension.RULES.heavenSlots} to enter Heaven`
-    : nextRank
-    ? localizeText(
-        {
-          fr: '🎯 Prochain palier : {rank} ({remaining} AP restants)',
-          en: '🎯 Next milestone: {rank} ({remaining} AP to go)'
-        },
-        { rank: formatEloRankLabel(nextRank), remaining }
-      )
-    : localizeText({
-        fr: '🏆 Tu es déjà au rang max (Heaven).',
-        en: '🏆 You are already at the top rank (Heaven).'
-      });
-  const gateLine = 'Honor required: Eclipse 130 · Summit 150 · Heaven 170';
+  const honor = player.honor ?? ascension.RULES.honorStart;
+  const goal = ascension.nextGoal(Math.round(soloElo), honor, nextRank);
+  const goalLine = `🎯 ${goal}`;
+  const gateLine = `Your Honor: ${honor} · required: Eclipse 130, Summit 150, Heaven 170`;
 
   // Carte du chemin : les 6 zones du bas (Abyss) vers le haut (Heaven), avec le rang actuel.
   // Texte de l'image toujours en anglais, comme les autres overlays.
@@ -6104,9 +6088,7 @@ async function handleRanksCommand(message) {
       title: 'ASCENSION TO HEAVEN',
       subtitle: `Your AP: ${Math.round(soloElo)}`,
       here: 'YOU ARE HERE',
-      footer: waitingForSlot
-        ? `Reach the top ${ascension.RULES.heavenSlots} to enter Heaven`
-        : nextRank ? `Next rank: ${nextRank.name} (${remaining} AP to go)` : 'Top rank reached: Heaven'
+      footer: nextRank ? goal : 'Top rank reached: Heaven'
     });
   } catch (err) {
     errorLog('Failed to render ranks path:', err);
@@ -9236,6 +9218,14 @@ async function startMatch(participants, fallbackChannel, isPl = false, draftedTe
   const matchThread = await createMatchThread(channel, state.matchId, lobbyRole, participantIds);
   if (matchThread) {
     state.threadId = matchThread.id;
+  }
+  if (isPl) {
+    // Le meilleur capitaine héberge : une seule personne sait que c'est à elle d'agir
+    const host = teams.blue[0];
+    await (matchThread || channel).send({
+      content: `🎮 <@${host.discordId}>, you are the host: create the room and post its code here.`,
+      allowedMentions: { users: [host.discordId] }
+    }).catch((err) => warn('Unable to announce the room host:', err?.message || err));
   }
   activeMatches.set(state.matchId, state);
 

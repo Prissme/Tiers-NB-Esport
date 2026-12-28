@@ -6,7 +6,7 @@ const { ActionRowBuilder, ApplicationCommandOptionType, ButtonBuilder, ButtonSty
 const { looseKey } = require('./match-result');
 
 const NAME_PATTERN = /^ATH\s+\S/i; // compte dédié, renommé « ATH <pseudo> »
-const BAD_NAME = '❌ Create a new in-game account named **ATH <your name>**, then run /register with its profile.';
+const BAD_NAME = '❌ Create a new in-game account named **ATH <your name>** (the bot uses this name to recognise you on end screens), then run /register with its profile.';
 const TAKEN_NAME = '❌ Another player already uses this name. Pick a different one, rename the account and run /register again.';
 const ROLE_NAME = 'ATH Player';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
@@ -130,7 +130,7 @@ async function handleConfirm(interaction, { supabase, getOrCreatePlayer }) {
     });
   }
   await member.roles.add(await ensureRole(interaction.guild), 'Inscription /register');
-  return interaction.editReply({ content: `✅ Registered! You have the **${ROLE_NAME}** role, you can now use \`!join\`.`, components: [] });
+  return interaction.editReply({ content: `✅ Registered! You have the **${ROLE_NAME}** role, type \`!join\` to play your first match. \`!help\` explains the rest.`, components: [] });
 }
 
 async function handleInteraction(interaction, deps) {

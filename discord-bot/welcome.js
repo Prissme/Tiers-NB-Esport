@@ -30,6 +30,7 @@ const TIER_EMOJIS = {
 const BEST_COUNTRIES_CHANNEL_ID = '1528195571096096844';
 const BEST_PLAYERS_CHANNEL_ID = '1505250882231468102';
 const QUESTIONS_CHANNEL_ID = '1376052088047665242';
+const PL_QUEUE_CHANNEL_ID = process.env.PL_QUEUE_CHANNEL_ID || '1442580781527732334';
 
 /**
  * Construit le message de bienvenue (1 embed, en anglais).
@@ -53,7 +54,17 @@ function buildWelcomeMessage(ctx = {}) {
     )
     .addFields(
       {
-        name: '🏆 How to earn points',
+        name: '☁️ Ascension To Heaven (ranked 3v3)',
+        value: [
+          '**1.** Create a new in-game account named **ATH yourname**: the bot uses this name to recognise you on end screens.',
+          '**2.** On the server, run `/register` with a screenshot of that profile.',
+          `**3.** Type \`!join\` in <#${PL_QUEUE_CHANNEL_ID}>, then press **I'm ready** within 1 minute.`,
+          '**4.** The host shares the room code. After the game, post the end screen in the match thread.',
+          'Win to earn AP. Play fair and lead well to get 👑: higher ranks also require Honor.'
+        ].join('\n')
+      },
+      {
+        name: '🏆 How to earn tier points',
         value: [
           'Perform well in **tournaments** and **international scrims** to earn points.',
           'The more you perform, the more points you get and the higher you climb the leaderboard.'

@@ -67,6 +67,17 @@ function applyGate(oldAp, newAp, honor) {
   return gate ? { ap: gate.ap - 1, gate } : { ap: newAp, gate: null };
 }
 
+// Ce qui manque pour le palier suivant : AP, Honneur ou les deux (texte affiché au joueur)
+function nextGoal(ap, honor, next) {
+  if (!next) return 'Highest rank reached';
+  const gate = HONOR_GATES.find((g) => g.ap === next.min);
+  if (ap >= next.min) return `Reach the top ${RULES.heavenSlots} to enter ${next.name}`;
+  const missing = gate ? Math.max(0, gate.honor - honor) : 0;
+  if (!missing) return `${next.min - ap} AP to ${next.name}`;
+  if (ap >= next.min - 1) return `${next.name} locked: ${missing} more Honor needed`;
+  return `${next.min - ap} AP and ${missing} Honor to ${next.name}`;
+}
+
 // Capitaines : les deux meilleurs niveaux cachés parmi ceux qui ont assez d'Honneur.
 // `first` est le moins fort : il choisit en premier.
 function pickCaptains(players) {
@@ -89,4 +100,4 @@ function autoDraft(players) {
   return teams;
 }
 
-module.exports = { RULES, HONOR_GATES, MU, SIGMA, level, targetAp, rateTeams, apDelta, applyGate, pickCaptains, PICK_ORDER, autoDraft };
+module.exports = { RULES, HONOR_GATES, MU, SIGMA, level, targetAp, rateTeams, apDelta, applyGate, nextGoal, pickCaptains, PICK_ORDER, autoDraft };
