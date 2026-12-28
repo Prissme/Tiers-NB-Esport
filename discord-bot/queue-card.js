@@ -71,14 +71,33 @@ async function renderQueueCard(players, size) {
   return gif;
 }
 
-const renderQueueStill = (players, size) => timed('image fixe rendue', { players, size, still: true });
+// Cache mémoire des images fixes : une même file ou un même profil ne se rend qu'une fois
+const renderCache = new Map();
+const RENDER_CACHE_MAX = 60;
+
+async function memoRender(key, build) {
+  if (renderCache.has(key)) {
+    const value = renderCache.get(key);
+    renderCache.delete(key);
+    renderCache.set(key, value);
+    return value;
+  }
+  const value = await build();
+  renderCache.set(key, value);
+  if (renderCache.size > RENDER_CACHE_MAX) renderCache.delete(renderCache.keys().next().value);
+  return value;
+}
+
+const renderQueueStill = (players, size) => memoRender(`queue:${JSON.stringify([players, size])}`,
+  () => timed('image fixe rendue', { players, size, still: true }));
 
 // match = { matchId, map, mode, teams: { blue, red } }
 const renderMatchCard = (match, still = false) =>
   timed(still ? 'match (image fixe) rendu' : 'match (animation) rendu', { ...match, still });
 
-const renderProfileCard = (profile, still = false) =>
-  timed(still ? 'profil (image fixe) rendu' : 'profil (animation) rendu', { profile, still });
+const renderProfileCard = (profile, still = false) => (still
+  ? memoRender(`profile:${JSON.stringify(profile)}`, () => timed('profil (image fixe) rendu', { profile, still: true }))
+  : timed('profil (animation) rendu', { profile, still }));
 
 // Prépare le décor en cache après le démarrage, pour que le premier !queue ne le paie pas
 setTimeout(() => {
