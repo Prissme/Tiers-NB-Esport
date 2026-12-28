@@ -11745,8 +11745,11 @@ async function handleScreenshot(message, state) {
   let thinking = null;
   try {
     thinking = await reply('🔎 Checking the screenshot...');
-    const res = await fetch(image.url);
+    const step = (name) => console.log(`[screen] match #${state.matchId}: ${name}`);
+    step('download');
+    const res = await fetch(image.url, { signal: AbortSignal.timeout(20_000) });
     const buffer = Buffer.from(await res.arrayBuffer());
+    step('duplicate check');
 
     // La même image ne peut pas valider deux matchs
     const hash = createHash('sha256').update(buffer).digest('hex');
@@ -11756,7 +11759,9 @@ async function handleScreenshot(message, state) {
     if (usedError) throw new Error(usedError.message);
     if (used?.length) return await thinking.edit('❌ This screenshot was already used for another match.');
 
+    step('Gemini');
     const screen = await analyzeEndScreen(buffer, image.contentType, undefined, { maps: MAP_POOL.map((m) => m.map) });
+    step('verification');
     const profiles = await performanceStores.playerStore.getPlayersByDiscordIds([...state.participants], { forceRefresh: true });
     const gameNames = new Map([...state.participants].map((id) => [id, profiles.get(id)?.game_name]));
     const { winner, problems, assigned } = verifyScreen(screen, state.teams, gameNames, state.primaryMap?.map);

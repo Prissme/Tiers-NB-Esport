@@ -122,7 +122,8 @@ async function callGemini(model, prompt, image, schema) {
     response = await fetch(`${endpoint(model)}?key=${GEMINI_API_KEY}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(45_000)
     });
     if (![500, 503].includes(response.status) || !delay) break;
     await new Promise((resolve) => setTimeout(resolve, delay));
