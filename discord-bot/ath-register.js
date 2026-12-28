@@ -15,6 +15,31 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MIN_ACCOUNT_DAYS = Number(process.env.MIN_ACCOUNT_DAYS || 30);
 const pending = new Map(); // id Discord -> profil lu, en attente de confirmation
 
+// Chaque lecture appelle Gemini : délai, plafond par joueur et plafond global (sur 24 h glissantes)
+const COOLDOWN_MS = 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const USER_DAILY_LIMIT = Number(process.env.REGISTER_USER_LIMIT || 5);
+const GLOBAL_DAILY_LIMIT = Number(process.env.REGISTER_GLOBAL_LIMIT || 200);
+const attempts = new Map(); // id Discord -> dates des essais (remis à zéro au redémarrage)
+
+// Renvoie le message de refus, ou null après avoir compté l'essai
+function takeAttempt(userId, now = Date.now()) {
+  let total = 0;
+  for (const [id, dates] of attempts) {
+    const recent = dates.filter((date) => now - date < DAY_MS);
+    if (recent.length) attempts.set(id, recent);
+    else attempts.delete(id);
+    total += recent.length;
+  }
+  const mine = attempts.get(userId) || [];
+  const wait = mine.length ? mine.at(-1) + COOLDOWN_MS - now : 0;
+  if (wait > 0) return `⏳ Wait ${Math.ceil(wait / 1000)} s before trying again.`;
+  if (mine.length >= USER_DAILY_LIMIT) return `❌ ${USER_DAILY_LIMIT} attempts in 24 h: come back tomorrow, or ask the staff.`;
+  if (total >= GLOBAL_DAILY_LIMIT) return '❌ Registrations are full for today. Try again tomorrow.';
+  attempts.set(userId, [...mine, now]);
+  return null;
+}
+
 const slashCommands = [{
   name: 'register',
   description: 'Register with the profile screenshot of your new « ATH yourname » account',
@@ -93,6 +118,9 @@ async function handleCommand(interaction, { supabase }) {
   if (!image.contentType?.startsWith('image/') || image.size > MAX_IMAGE_BYTES) {
     return interaction.editReply('❌ Send an image under 8 MB.');
   }
+  // Compté avant tout appel : deux commandes simultanées ne passent pas
+  const refused = takeAttempt(interaction.user.id);
+  if (refused) return interaction.editReply(refused);
   const download = await fetch(image.url);
   const profile = await readProfile(Buffer.from(await download.arrayBuffer()), image.contentType);
   const name = String(profile.playerName || '').trim().slice(0, 40);
@@ -153,4 +181,4 @@ async function handleInteraction(interaction, deps) {
   return true;
 }
 
-module.exports = { slashCommands, handleInteraction, hasRole, ensureRole, normalizeTag, ROLE_NAME };
+module.exports = { takeAttempt, slashCommands, handleInteraction, hasRole, ensureRole, normalizeTag, ROLE_NAME };

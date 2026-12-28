@@ -125,6 +125,14 @@ function crownPrompt(matchId) {
   };
 }
 
+// Match annulé : pas de 👑, seulement le signalement
+function cancelledPrompt(matchId) {
+  return {
+    content: `Match #${matchId} was cancelled. If a player caused it (no room, left, insults), players of this match can report them for 24 h.`,
+    components: [new ActionRowBuilder().addComponents(button(`asc:report:${matchId}`, 'Report a player', ButtonStyle.Secondary))]
+  };
+}
+
 // Les autres joueurs du match, avec leur camp vu par `userId`
 async function playerOptions(guild, teams, userId) {
   const team = teams.find((ids) => ids.includes(userId));
@@ -265,7 +273,7 @@ async function handleCrown(interaction, supabase, hooks) {
     await interaction.showModal(new ModalBuilder()
       .setCustomId(`asc:proof:${matchId}:${targetId}:${interaction.values[0]}`)
       .setTitle('Proof required')
-      .addComponents(field('proof', 'Link to a screenshot or video', TextInputStyle.Short, 'https://...')));
+      .addComponents(field('proof', 'Link, or type "chat" (match thread)', TextInputStyle.Short, 'https://... or chat')));
     return true;
   }
 
@@ -277,7 +285,9 @@ async function handleCrown(interaction, supabase, hooks) {
 
   const { data: match, error } = await supabase
     .from('matches').select('team1_ids,team2_ids,status,completed_at').eq('id', matchId).single();
-  if (error || match?.status !== 'completed') return answer('Match not found.');
+  // Un match annulé se signale, mais ne donne pas de 👑
+  const allowed = action === 'crown' || action === 'give' ? ['completed'] : ['completed', 'cancelled'];
+  if (error || !allowed.includes(match?.status)) return answer('Match not found.');
   const players = [...match.team1_ids, ...match.team2_ids];
   if (!players.includes(interaction.user.id)) return answer("You didn't play this match.");
   if (Date.now() - Date.parse(match.completed_at) > DAY_MS) return answer('This match is more than 24 hours old.');
@@ -297,9 +307,14 @@ async function handleCrown(interaction, supabase, hooks) {
 
   if (action === 'proof') {
     const reason = REASONS[reasonKey];
-    const proof = interaction.fields.getTextInputValue('proof').trim();
+    let proof = interaction.fields.getTextInputValue('proof').trim();
     if (!reason || !players.includes(targetId) || targetId === interaction.user.id) return answer('Invalid report.');
-    if (!/^https:\/\/\S+\.\S+$/.test(proof)) return answer('Proof must be a link starting with https://');
+    if (/^chat$/i.test(proof)) {
+      const { data: saved } = await supabase.from('ath_match_transcripts').select('url').eq('match_id', Number(matchId)).maybeSingle();
+      if (!saved) return answer('No chat was saved for this match yet. Try again in a minute, or add a link.');
+      proof = saved.url;
+    }
+    if (!/^https:\/\/\S+\.\S+$/.test(proof)) return answer('Proof must be a link starting with https://, or "chat".');
     const { data: report, error: insertError } = await supabase.from('ascension_reports')
       .insert({ match_id: Number(matchId), reporter_id: interaction.user.id, reported_id: targetId, reason, proof })
       .select('id').single();
@@ -332,4 +347,4 @@ async function handleCrown(interaction, supabase, hooks) {
   return answer('👑 Sent!');
 }
 
-module.exports = { runReadyCheck, runDraft, crownPrompt, sendCrownDMs, handleCrown };
+module.exports = { runReadyCheck, runDraft, crownPrompt, cancelledPrompt, sendCrownDMs, handleCrown };

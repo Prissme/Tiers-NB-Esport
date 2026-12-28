@@ -452,6 +452,7 @@ const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const { verifyScreen } = require('./match-result');
 const antiWintrade = require('./anti-wintrade');
+const { archiveThread } = require('./match-transcript');
 const { createContest } = require('./result-contest');
 const resultContest = createContest({
   getMatch: (matchId) => activeMatches.get(matchId),
@@ -1186,7 +1187,10 @@ async function handlePLMatchTimeout(messageId) {
       !matchState && matchInfo?.players
         ? {
             threadId: matchInfo.players.threadId || null,
-            lobbyRoleId: matchInfo.players.lobbyRoleId || null
+            lobbyRoleId: matchInfo.players.lobbyRoleId || null,
+            matchId: matchInfo.players.matchId || null,
+            channelId: matchInfo.players.channelId || null,
+            isPl: true
           }
         : null;
 
@@ -1203,8 +1207,9 @@ async function handlePLMatchTimeout(messageId) {
       });
     }
 
-    if (matchState?.matchId) {
-      await updateMatchRecord(matchState.matchId, {
+    const timedOutMatchId = matchState?.matchId || runtimeState?.matchId;
+    if (timedOutMatchId) {
+      await updateMatchRecord(timedOutMatchId, {
         status: 'cancelled',
         winner: null,
         completed_at: new Date().toISOString()
@@ -5520,6 +5525,23 @@ async function handleRoomLeaveCommand(message) {
   });
 }
 
+const TEMP_REPLY_MS = 15 * 1000;
+
+// Réponse visible même avec les MP fermés, effacée pour garder le salon propre
+async function replyTemporarily(message, payload) {
+  const body = typeof payload === 'string' ? { content: payload } : payload;
+  try {
+    const sent = await message.channel.send({
+      ...body,
+      content: [`<@${message.author.id}>`, body.content].filter(Boolean).join(' '),
+      allowedMentions: { users: [message.author.id] }
+    });
+    setTimeout(() => sent.delete().catch(() => null), TEMP_REPLY_MS).unref?.();
+  } catch (err) {
+    warn('Unable to reply to queue command:', err?.message || err);
+  }
+}
+
 async function handlePLJoinCommand(message) {
   if (!message.guild || message.guild.id !== DISCORD_GUILD_ID) {
     return;
@@ -5531,18 +5553,12 @@ async function handlePLJoinCommand(message) {
     runInBackground('PL queue', processPLQueue); // la draft ne doit pas bloquer la réponse
   }
 
-  const replyContent = buildPLJoinReplyContent(joinResult);
-
-  try {
-    if (joinResult.blockedByRankGap) {
-      await message.author.send({ embeds: [buildRankGapErrorEmbed()] });
-    } else if (joinResult.blockedByMissingPLRole) {
-      await message.author.send({ embeds: [buildMissingPLRoleEmbed()] });
-    } else {
-      await message.author.send(replyContent);
-    }
-  } catch (err) {
-    warn('Unable to send PL join DM:', err?.message || err);
+  if (joinResult.blockedByRankGap) {
+    await replyTemporarily(message, { embeds: [buildRankGapErrorEmbed()] });
+  } else if (joinResult.blockedByMissingPLRole) {
+    await replyTemporarily(message, { embeds: [buildMissingPLRoleEmbed()] });
+  } else {
+    await replyTemporarily(message, buildPLJoinReplyContent(joinResult));
   }
 
   if (message.deletable) {
@@ -5562,11 +5578,7 @@ async function handlePLLeaveCommand(message) {
       : 'You left the Ascension To Heaven queue.'
     : 'You are not in the Ascension To Heaven queue.';
 
-  try {
-    await message.author.send(replyContent);
-  } catch (err) {
-    warn('Unable to send PL leave DM:', err?.message || err);
-  }
+  await replyTemporarily(message, replyContent);
 
   if (message.deletable) {
     await message.delete().catch(() => null);
@@ -9021,7 +9033,7 @@ async function createMatchThread(channel, matchId, lobbyRole, participantIds) {
     await addMembersToThread(thread, participantIds);
 
     await thread.send({
-      content: 'When the game is over, post the end screen with stats here: it sets the winner.'
+      content: 'When the game is over, post the end screen with stats here: it sets the winner.\nThis chat is saved for the staff when the match ends.'
     });
 
     await thread.send({
@@ -9045,6 +9057,15 @@ async function createMatchThread(channel, matchId, lobbyRole, participantIds) {
   }
 }
 
+// Match annulé : le bouton de signalement reste disponible 24 h
+async function offerCancelledReport({ matchId, channelId }) {
+  const { data, error } = await supabase.from('matches').select('status').eq('id', matchId).maybeSingle();
+  if (error) throw new Error(error.message);
+  if (data?.status !== 'cancelled') return;
+  const channel = (channelId && await client.channels.fetch(channelId).catch(() => null)) || matchChannel || plQueueChannel;
+  if (channel?.isTextBased()) await channel.send(ascensionUi.cancelledPrompt(matchId));
+}
+
 async function cleanupMatchResources(state) {
   if (!state) {
     return;
@@ -9065,10 +9086,24 @@ async function cleanupMatchResources(state) {
     }
 
     if (thread?.isThread?.()) {
-      await thread.delete('Match resolved — removing private thread').catch((err) => {
-        warn('Unable to delete match thread:', err?.message || err);
-      });
+      // Le fil n'est supprimé qu'une fois la transcription chez le staff
+      const archived = state.isPl === false || await client.channels
+        .fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID)
+        .then((channel) => archiveThread({ thread, matchId: state.matchId, channel, supabase }))
+        .catch((err) => {
+          warn(`Thread of match #${state.matchId} kept, archive failed:`, err?.message || err);
+          return false;
+        });
+      if (archived) {
+        await thread.delete('Match resolved — removing private thread').catch((err) => {
+          warn('Unable to delete match thread:', err?.message || err);
+        });
+      }
     }
+  }
+
+  if (state.isPl !== false && state.matchId) {
+    await offerCancelledReport(state).catch((err) => warn('Unable to post report button:', err?.message || err));
   }
 
   if (state.lobbyRoleId) {
