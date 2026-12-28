@@ -447,6 +447,7 @@ const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
 const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard } = require('./queue-card');
+const { renderRanksPathPng } = require('./ranks-path');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const { verifyScreen } = require('./match-result');
@@ -6180,6 +6181,37 @@ async function handleRanksCommand(message) {
         en: '🏆 You are already at the top rank (Heaven).'
       });
 
+  // Carte du chemin : les 6 zones du bas (Abyss) vers le haut (Heaven), avec le rang actuel.
+  // Texte de l'image toujours en anglais, comme les autres overlays.
+  const bottomUpRanks = ELO_RANKS.slice().reverse();
+  const rankRangeLabel = (rank, next) => {
+    if (!next) {
+      return `${rank.min}+ AP`;
+    }
+    if (rank.min === -Infinity) {
+      return `< ${next.min} AP`;
+    }
+    return `${rank.min}–${next.min - 1} AP`;
+  };
+  let pathImage = null;
+  try {
+    const currentPos = bottomUpRanks.findIndex((rank) => rank.name === currentRank?.name);
+    pathImage = await renderRanksPathPng({
+      ranks: bottomUpRanks.map((rank, index) => ({
+        name: rank.name,
+        label: rankRangeLabel(rank, bottomUpRanks[index + 1])
+      })),
+      current: currentPos >= 0 ? currentPos : null,
+      ap: Math.round(soloElo),
+      title: 'ASCENSION TO HEAVEN',
+      subtitle: `Your AP: ${Math.round(soloElo)}`,
+      here: 'YOU ARE HERE',
+      footer: nextRank ? `Next rank: ${nextRank.name} (${remaining} AP to go)` : 'Top rank reached: Heaven'
+    });
+  } catch (err) {
+    errorLog('Failed to render ranks path:', err);
+  }
+
   const PAGE_SIZE = 8;
   const rankPages = [];
   for (let index = 0; index < progressionLines.length; index += PAGE_SIZE) {
@@ -6196,7 +6228,7 @@ async function handleRanksCommand(message) {
       { current: pageIndex + 1, total: rankPages.length }
     );
 
-    return new EmbedBuilder()
+    const embed = new EmbedBuilder()
       .setTitle(localizeText({ fr: 'Rangs Ascension To Heaven', en: 'Ascension To Heaven ranks' }))
       .setDescription(goalLine)
       .addFields(
@@ -6218,6 +6250,10 @@ async function handleRanksCommand(message) {
       .setFooter({ text: pageLabel })
       .setColor(0x9b59b6)
       .setTimestamp(new Date());
+    if (pathImage) {
+      embed.setImage('attachment://ranks-path.png');
+    }
+    return embed;
   };
 
   let currentPage = 0;
@@ -6240,6 +6276,7 @@ async function handleRanksCommand(message) {
   const sentMessage = await message.reply({
     embeds: [buildRanksEmbed(currentPage)],
     components: needsPagination ? [buildNavigationRow()] : [],
+    files: pathImage ? [{ attachment: pathImage, name: 'ranks-path.png' }] : [],
     allowedMentions: { repliedUser: false }
   });
 
