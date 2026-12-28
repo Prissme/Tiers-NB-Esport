@@ -57,7 +57,7 @@ function buildWelcomeMessage(ctx = {}) {
         name: '☁️ Ascension To Heaven (ranked 3v3)',
         value: [
           '**1.** Create a new in-game account named **ATH yourname**: the bot uses this name to recognise you on end screens.',
-          '**2.** On the server, run `/register` with a screenshot of that profile.',
+          '**2.** On the server, run `/register` with a screenshot of that profile (player tag visible). New members can register after a few days.',
           `**3.** Type \`!join\` in <#${PL_QUEUE_CHANNEL_ID}>, then press **I'm ready** within 1 minute.`,
           '**4.** The host shares the room code. After the game, post the end screen in the match thread.',
           'Win to earn AP. Play fair and lead well to get 👑: higher ranks also require Honor.'

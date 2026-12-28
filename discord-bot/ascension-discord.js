@@ -196,16 +196,21 @@ async function handleStaffDecision(interaction, supabase, hooks, action, reportI
   await safely(() => hooks.onSanction(result));
   await safely(() => hooks.sendDM(result.discord_id, {
     content: `⚖️ Sanction for match #${result.match_id}: ${describeSanction(result)}. You can appeal once, within 7 days.`,
-    components: [new ActionRowBuilder().addComponents(button(`asc:appeal:${result.sanction_id}`, 'Appeal', ButtonStyle.Secondary))]
+    components: [new ActionRowBuilder().addComponents(button(`asc:appeal:${result.sanction_id}:${interaction.user.id}`, 'Appeal', ButtonStyle.Secondary))]
   }));
   return closeStaffMessage(interaction, `✅ <@${result.discord_id}>: ${describeSanction(result)}, decided`);
 }
 
-async function handleAppealDecision(interaction, supabase, hooks, action, sanctionId) {
+async function handleAppealDecision(interaction, supabase, hooks, action, sanctionId, deciderId) {
   const say = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
   if (!hooks.isStaff(interaction)) return say('Staff only.');
   await interaction.deferUpdate();
   const private_ = (content) => interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+
+  // Annuler sa propre sanction reste permis, la maintenir non
+  if (action === 'uphold' && deciderId === interaction.user.id) {
+    return private_('You gave this sanction: another staff member must uphold it.');
+  }
 
   const { data: sanction } = await supabase.from('ath_sanctions').select('match_id').eq('id', Number(sanctionId)).maybeSingle();
   if (!sanction) return private_('Sanction not found.');
@@ -225,7 +230,7 @@ async function handleAppealDecision(interaction, supabase, hooks, action, sancti
   return closeStaffMessage(interaction, lifted ? '✅ Sanction cancelled' : '❌ Sanction upheld');
 }
 
-async function handleAppealText(interaction, supabase, hooks, sanctionId) {
+async function handleAppealText(interaction, supabase, hooks, sanctionId, deciderId = '') {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const text = interaction.fields.getTextInputValue('text').trim();
   const { data: status, error } = await supabase.rpc('ath_open_appeal', {
@@ -238,10 +243,10 @@ async function handleAppealText(interaction, supabase, hooks, sanctionId) {
   };
   if (error || status !== 'ok') return interaction.editReply(replies[status] || '❌ Unable to save your appeal.');
   await hooks.postToStaff({
-    content: `📨 Appeal on sanction #${sanctionId} by <@${interaction.user.id}>:\n> ${text.replace(/\n/g, '\n> ')}`,
+    content: `📨 Appeal on sanction #${sanctionId} by <@${interaction.user.id}>${deciderId ? ` (sanctioned by <@${deciderId}>)` : ''}:\n> ${text.replace(/\n/g, '\n> ')}`,
     components: [new ActionRowBuilder().addComponents(
-      button(`asc:lift:${sanctionId}`, 'Cancel the sanction', ButtonStyle.Success),
-      button(`asc:uphold:${sanctionId}`, 'Uphold', ButtonStyle.Secondary))],
+      button(`asc:lift:${sanctionId}:${deciderId}`, 'Cancel the sanction', ButtonStyle.Success),
+      button(`asc:uphold:${sanctionId}:${deciderId}`, 'Uphold', ButtonStyle.Secondary))],
     allowedMentions: { parse: [] }
   });
   return interaction.editReply('📨 Appeal sent to the staff.');
@@ -256,16 +261,16 @@ async function handleCrown(interaction, supabase, hooks) {
   }
   // Pour le recours, `matchId` contient l'identifiant de la sanction
   if (action === 'lift' || action === 'uphold') {
-    await handleAppealDecision(interaction, supabase, hooks, action, matchId);
+    await handleAppealDecision(interaction, supabase, hooks, action, matchId, targetId);
     return true;
   }
   if (action === 'appeal') {
-    await interaction.showModal(new ModalBuilder().setCustomId(`asc:appealtext:${matchId}`).setTitle('Appeal')
+    await interaction.showModal(new ModalBuilder().setCustomId(`asc:appealtext:${matchId}:${targetId || ''}`).setTitle('Appeal')
       .addComponents(field('text', 'Why is this sanction wrong?', TextInputStyle.Paragraph, 'Explain and add links')));
     return true;
   }
   if (action === 'appealtext') {
-    await handleAppealText(interaction, supabase, hooks, matchId);
+    await handleAppealText(interaction, supabase, hooks, matchId, targetId);
     return true;
   }
   // La preuve se saisit dans un formulaire, qui doit être la première réponse

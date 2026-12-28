@@ -454,6 +454,8 @@ const { verifyScreen } = require('./match-result');
 const antiWintrade = require('./anti-wintrade');
 const { archiveThread } = require('./match-transcript');
 const { createContest } = require('./result-contest');
+const { dodgeRequest, createDodgeReview } = require('./dodge-review');
+const { currentStats } = require('./player-stats');
 const resultContest = createContest({
   getMatch: (matchId) => activeMatches.get(matchId),
   persist: (state) => persistMatch(state),
@@ -1364,6 +1366,7 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
 }
 
 const QUEUE_MAX_WAIT_MS = 30 * 60 * 1000;
+const ABUSIVE_CONTEST_HONOR = 15;
 const DISPUTE_REMINDER_MS = 30 * 60 * 1000;
 
 // Les joueurs qui attendent depuis 30 minutes sont retirés : moins d'absents au ready check
@@ -1390,7 +1393,7 @@ async function remindDisputes() {
   if (!open.length) return;
   const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
   await channel.send({
-    content: `<@&${PL_ADMIN_ROLE_ID}> contested results waiting: ${open.map((state) => `#${state.matchId}`).join(', ')}. Use \`!forceresult <id> blue|red\` or \`/cancelmatch\`.`,
+    content: `<@&${PL_ADMIN_ROLE_ID}> contested results waiting: ${open.map((state) => `#${state.matchId}`).join(', ')}. Use \`!forceresult <id> blue|red [abusive]\` or \`/cancelmatch\`.`,
     allowedMentions: { roles: [PL_ADMIN_ROLE_ID] }
   });
 }
@@ -4188,13 +4191,17 @@ async function syncMemberRankRole(guildContext, discordId, rating, options = {})
 
 function getPendingMatchForUser(userId) {
   for (const matchState of activeMatches.values()) {
-    if (!matchState.resolved && matchState.participants?.has(userId)) {
+    // Capture vérifiée (en attente ou contestée) : les joueurs peuvent rejouer
+    if (!matchState.resolved && !matchState.claim && matchState.participants?.has(userId)) {
       return matchState;
     }
   }
 
   for (const record of runtimeActiveMatchesCache.values()) {
     if (record?.status !== 'pending') {
+      continue;
+    }
+    if (record.players?.state?.claim || activeMatches.get(record.players?.matchId)?.claim) {
       continue;
     }
 
@@ -9478,7 +9485,31 @@ async function applySanction(result) {
   }
 }
 
-async function applyMatchOutcome(state, outcome, userId) {
+// Les écritures de rang passent l'une après l'autre : un joueur peut avoir deux résultats en attente
+let ratingWrites = Promise.resolve();
+function queueRatingWrite(task) {
+  const run = ratingWrites.then(task);
+  ratingWrites = run.catch(() => null);
+  return run;
+}
+
+// Le résultat peut arriver après d'autres matchs : on repart des valeurs actuelles en base
+async function refreshMatchPlayers(state) {
+  const players = [...state.teams.blue, ...state.teams.red];
+  const rows = await performanceStores.playerStore.getPlayersByDiscordIds(
+    players.map((p) => p.discordId), { forceRefresh: true });
+  for (const player of players) {
+    const row = rows.get(String(player.discordId));
+    if (!row) throw new Error(`Unable to reload player ${player.discordId}`);
+    Object.assign(player, currentStats(row, ascension.RULES.honorStart, normalizeRating));
+  }
+}
+
+function applyMatchOutcome(state, outcome, userId) {
+  return queueRatingWrite(() => applyMatchOutcomeNow(state, outcome, userId));
+}
+
+async function applyMatchOutcomeNow(state, outcome, userId) {
   if (state.resolved) {
     return null;
   }
@@ -9510,6 +9541,7 @@ async function applyMatchOutcome(state, outcome, userId) {
     return summary;
   }
 
+  await refreshMatchPlayers(state);
   const { updates, changes, shieldLogLines } = computePlRatings(state, outcome);
 
   // Même groupe encore et encore : les gains d'AP sont réduits
@@ -9616,9 +9648,29 @@ async function applyMatchOutcome(state, outcome, userId) {
   return summary;
 }
 
+const handleDodgeReview = createDodgeReview({
+  isStaff: (interaction) => hasPLAdminAccess(interaction),
+  getPlayersOfMatch: async (matchId) => {
+    const { data, error } = await supabase.from('matches').select('team1_ids,team2_ids').eq('id', matchId).single();
+    if (error) throw new Error(error.message);
+    return [...(data.team1_ids || []), ...(data.team2_ids || [])].map(String);
+  },
+  // Même file d'attente que les résultats : les AP ne sont jamais écrits en parallèle
+  penalize: (discordId) => queueRatingWrite(async () => {
+    performanceStores.playerStore.invalidatePlayer(discordId);
+    const player = await fetchPlayerByDiscordId(discordId);
+    if (!player) throw new Error(`Unknown player ${discordId}`);
+    await applyDodgePenalty({
+      discordId, playerId: player.id, displayName: player.name, soloElo: player.solo_elo, honor: player.honor
+    });
+  }),
+  onError: (...args) => errorLog(...args)
+});
+
 async function handleInteraction(interaction) {
   if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
   if (await resultContest.handleInteraction(interaction)) return;
+  if (await handleDodgeReview(interaction)) return;
   if ((interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) && await ascensionUi.handleCrown(interaction, supabase, {
     onHonorChange: (id) => id && runInBackground('Honor change', () => applyHonorChange(id)),
     onSanction: applySanction,
@@ -9957,7 +10009,7 @@ async function handleInteraction(interaction) {
                 '`!ranks` — View ranks',
                 '`!maps` — View maps',
                 'After a match, post the end screen with stats in the match thread',
-                'The losing team has 5 minutes to contest the result',
+                'The losing team has 15 minutes to confirm or contest the result. You can queue again right away',
                 'Give your 👑 or report a player with the buttons posted after the match',
                 'Honor: +1 for your first 👑 in a match, +3 from two. Needed to hold Eclipse, Summit and Heaven'
               ].join('\n')
@@ -10614,8 +10666,8 @@ async function handleInteraction(interaction) {
         const targetUser = await interaction.client.users.fetch(targetId);
         await targetUser.send({
           content: localizeText({
-            fr: `⚠️ Attention : tu as ${voteCount}/${DODGE_VOTES_REQUIRED} votes dodge contre toi sur le match #${matchState.matchId}. Un vote de plus entraînera -${DODGE_ELO_PENALTY} AP et un verrouillage d'1h.`,
-            en: `⚠️ Warning: you have ${voteCount}/${DODGE_VOTES_REQUIRED} dodge votes against you on match #${matchState.matchId}. One more vote will trigger -${DODGE_ELO_PENALTY} AP and a 1h lock.`
+            fr: `⚠️ Attention : tu as ${voteCount}/${DODGE_VOTES_REQUIRED} votes dodge contre toi sur le match #${matchState.matchId}. Un vote de plus enverra un signalement au staff.`,
+            en: `⚠️ Warning: you have ${voteCount}/${DODGE_VOTES_REQUIRED} dodge votes against you on match #${matchState.matchId}. One more vote will send a report to the staff.`
           })
         });
       } catch (err) {
@@ -10624,35 +10676,21 @@ async function handleInteraction(interaction) {
     }
 
     if (reachedThreshold && !matchState.penalizedDodges.has(targetId)) {
+      // Aucune pénalité automatique : le staff confirme ou rejette
+      matchState.penalizedDodges.add(targetId);
       try {
-        const result = await applyDodgePenalty(player);
-        matchState.penalizedDodges.add(targetId);
-        await persistMatch(matchState);
-
-        if (result.success) {
-          penaltyMessage = localizeText(
-            {
-              fr: '{name} perd {penalty} AP et prend un verrouillage de 1h pour dodge.',
-              en: '{name} loses {penalty} AP and receives a 1h lock for dodging.'
-            },
-            {
-              name: player?.displayName || `<@${targetId}>`,
-              penalty: DODGE_ELO_PENALTY
-            }
-          );
-        } else {
-          penaltyMessage = localizeText({
-            fr: 'Impossible de pénaliser ce joueur (profil manquant).',
-            en: 'Unable to penalize this player (missing profile).'
-          });
-        }
+        const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
+        await channel.send(dodgeRequest({
+          matchId: matchState.matchId, targetId, voters: [...voterSet],
+          penaltyAp: DODGE_ELO_PENALTY, penaltyHonor: -ascension.RULES.honorDodge
+        }));
+        penaltyMessage = 'Report sent to the staff: they decide on the penalty.';
       } catch (err) {
-        errorLog('Failed to apply dodge penalty:', err);
-        penaltyMessage = localizeText({
-          fr: 'Erreur lors de l\'application de la pénalité.',
-          en: 'Error while applying the penalty.'
-        });
+        matchState.penalizedDodges.delete(targetId);
+        errorLog('Failed to send the dodge report:', err?.message || err);
+        penaltyMessage = 'Unable to reach the staff channel: please tell a staff member.';
       }
+      await persistMatch(matchState);
     }
 
     let autoCancelled = false;
@@ -10697,7 +10735,7 @@ async function handleInteraction(interaction) {
 
     const followupLines = [voteLine];
     if (!reachedThreshold) {
-      followupLines.push('A dodge penalty needs at least 2 votes from each team.');
+      followupLines.push('A dodge report needs at least 2 votes from each team.');
     }
     if (penaltyMessage) {
       followupLines.push(penaltyMessage);
@@ -11640,9 +11678,11 @@ async function handleMessage(message) {
 
 // Le match dont le fil reçoit ce message (salon du match si le fil n'a pas pu être créé)
 function findScreenshotMatch(message) {
-  return [...activeMatches.values()].find((state) => state.isPl && (state.threadId
+  const matches = [...activeMatches.values()].filter((state) => state.isPl && (state.threadId
     ? state.threadId === message.channel.id
     : state.channelId === message.channel.id && state.participants.has(message.author.id)));
+  // Sans fil, un joueur peut avoir deux matchs ouverts : celui qui attend sa capture d'abord
+  return matches.find((state) => !state.claim) || matches[0];
 }
 
 const screenReadings = new Set();
@@ -11759,14 +11799,26 @@ async function resolveFromScreen(state, winner, userId, reply) {
 async function handleForceResult(message, args) {
   const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
   if (!hasPLAdminAccess(message)) return;
+  const abusive = args.at(-1)?.toLowerCase() === 'abusive';
+  if (abusive) args = args.slice(0, -1);
   const winner = args.at(-1)?.toLowerCase();
   const state = args.length > 1
     ? activeMatches.get(Number(args[0]))
     : [...activeMatches.values()].find((s) => s.threadId === message.channel.id);
-  if (!state || !['blue', 'red'].includes(winner)) return reply('Usage: `!forceresult [matchId] blue|red`');
+  if (!state || !['blue', 'red'].includes(winner)) return reply('Usage: `!forceresult [matchId] blue|red [abusive]`');
   if (state.participants.has(message.author.id)) return reply('❌ You played this match: ask another admin.');
+  const contester = state.claim?.disputedBy;
+  // « abusive » n'a de sens que si la contestation est rejetée
+  if (abusive && (!contester || winner !== state.claim.winner)) {
+    return reply('❌ `abusive` only applies when you keep the contested result.');
+  }
   await reply(`✅ Match #${state.matchId}: ${winner} win forced.`);
-  await resolveFromScreen(state, winner, message.author.id, reply);
+  const applied = await resolveFromScreen(state, winner, message.author.id, reply);
+  if (!applied || !abusive) return;
+  const { error } = await supabase.rpc('adjust_honor', { p_discord_id: contester, p_delta: -ABUSIVE_CONTEST_HONOR });
+  if (error) return reply('⚠️ Result applied, but the Honor penalty failed.');
+  await applyHonorChange(contester);
+  await reply(`⚖️ <@${contester}>: -${ABUSIVE_CONTEST_HONOR} Honor (abusive contest).`);
 }
 
 async function startUnifiedBot() {

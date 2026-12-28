@@ -13,6 +13,9 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 // Frein aux smurfs : un compte Discord tout neuf ne peut pas s'inscrire
 const MIN_ACCOUNT_DAYS = Number(process.env.MIN_ACCOUNT_DAYS || 30);
+// Ancienneté sur le serveur avant de pouvoir s'inscrire
+const MIN_SERVER_DAYS = Number(process.env.MIN_SERVER_DAYS || 3);
+const NO_TAG = '❌ Your player tag (#...) must be visible on the screenshot. Send your full profile screen.';
 const pending = new Map(); // id Discord -> profil lu, en attente de confirmation
 
 // Chaque lecture appelle Gemini : délai, plafond par joueur et plafond global (sur 24 h glissantes)
@@ -114,6 +117,10 @@ async function handleCommand(interaction, { supabase }) {
   if (ageDays < MIN_ACCOUNT_DAYS) {
     return interaction.editReply(`❌ Your Discord account must be at least ${MIN_ACCOUNT_DAYS} days old to register.`);
   }
+  const joined = interaction.member?.joinedTimestamp;
+  if (!joined || (Date.now() - joined) / 86_400_000 < MIN_SERVER_DAYS) {
+    return interaction.editReply(`❌ You need to be on this server for ${MIN_SERVER_DAYS} days before registering.`);
+  }
   const image = interaction.options.getAttachment('profile', true);
   if (!image.contentType?.startsWith('image/') || image.size > MAX_IMAGE_BYTES) {
     return interaction.editReply('❌ Send an image under 8 MB.');
@@ -130,9 +137,10 @@ async function handleCommand(interaction, { supabase }) {
   if (!NAME_PATTERN.test(name)) return interaction.editReply(BAD_NAME);
   if (await isNameTaken(supabase, name, interaction.user.id)) return interaction.editReply(TAKEN_NAME);
   const tag = normalizeTag(profile.playerTag);
+  if (!tag) return interaction.editReply(NO_TAG);
   pending.set(interaction.user.id, { name, tag });
   return interaction.editReply({
-    content: `Name read: **${name.replace(/([*_~`|>\\])/g, '\\$1')}**${tag ? ` (${tag})` : ''}\nIs that you?`,
+    content: `Name read: **${name.replace(/([*_~`|>\\])/g, '\\$1')}** (${tag})\nIs that you?`,
     allowedMentions: { parse: [] },
     components: [new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('athreg:ok').setLabel('Confirm').setStyle(ButtonStyle.Success),
