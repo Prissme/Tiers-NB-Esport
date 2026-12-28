@@ -6011,6 +6011,20 @@ async function attachMatchCard(sentMessage, cardGuild, state) {
   await sentMessage.edit({ embeds: [buildMatchImageEmbed('match.gif')], files: [{ attachment: gif, name: 'match.gif' }], attachments: [] });
 }
 
+// Image du match (les deux équipes) aussi postée dans le fil du match
+async function postMatchCardToThread(thread, cardGuild, state) {
+  const ids = [...state.teams.blue, ...state.teams.red].map((player) => player.discordId.toString());
+  const profiles = await performanceStores.playerStore.getPlayersByDiscordIds(ids);
+  const team = (players) => Promise.all(players.map((player) => buildCardPlayer(cardGuild, player.discordId, profiles)));
+  const still = await renderMatchCard({
+    matchId: state.matchId,
+    map: state.primaryMap?.map,
+    mode: state.primaryMap?.mode,
+    teams: { blue: await team(state.teams.blue), red: await team(state.teams.red) }
+  }, true);
+  await thread.send({ files: [{ attachment: still, name: 'match.png' }], allowedMentions: { parse: [] } });
+}
+
 async function handleQueueCommand(message) {
   if (!message.guild || message.guild.id !== DISCORD_GUILD_ID) {
     return;
@@ -9331,6 +9345,7 @@ async function startMatch(participants, fallbackChannel, isPl = false, draftedTe
   const matchThread = await createMatchThread(channel, state.matchId, lobbyRole, participantIds);
   if (matchThread) {
     state.threadId = matchThread.id;
+    runInBackground('Match card thread', () => postMatchCardToThread(matchThread, guildContext, state));
   }
   if (isPl) {
     // Le meilleur capitaine héberge : une seule personne sait que c'est à elle d'agir
@@ -11681,6 +11696,9 @@ async function handleMessage(message) {
       case 'unlocknoshow':
         await handleUnlockNoShowCommand(message);
         break;
+      case 'unstuck':
+        await handleUnstuckCommand(message);
+        break;
       case 'aide':
       case 'help':
         await handleHelpCommand(message, args);
@@ -11849,6 +11867,29 @@ async function handleUnlockNoShowCommand(message) {
   return reply(wasLocked
     ? `✅ Lock removed for <@${target.id}>, they can join the queue again.`
     : `ℹ️ <@${target.id}> had no active lock (the lock is cleared anyway).`);
+}
+
+// !unstuck @joueur : libère un joueur bloqué (« déjà en match » / draft) sans toucher aux matchs en cours
+async function handleUnstuckCommand(message) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  if (!hasPLAdminAccess(message)) return;
+  const target = message.mentions.users.first();
+  if (!target) return reply('Usage: `!unstuck @player`');
+  const id = target.id;
+  const wasDrafting = draftingPlayers.delete(id);
+  let cleared = 0;
+  for (const [messageId, record] of [...runtimeActiveMatchesCache.entries()]) {
+    if (record?.status !== 'pending') continue;
+    const ids = Array.isArray(record.players) ? record.players
+      : Array.isArray(record?.players?.ids) ? record.players.ids : [];
+    if (!ids.includes(id)) continue;
+    // Un match réellement en cours n'est jamais annulé ici
+    if ([...activeMatches.values()].some((s) => s.messageId === messageId)) continue;
+    await updateRuntimeActiveMatchStatus(messageId, 'timeout');
+    runtimeActiveMatchesCache.delete(messageId);
+    cleared += 1;
+  }
+  return reply(`✅ <@${id}> unstuck${wasDrafting ? ' (draft)' : ''}${cleared ? `, ${cleared} stale match(es) closed` : ''}. Re-queue them now.`);
 }
 
 async function handleForceResult(message, args) {
