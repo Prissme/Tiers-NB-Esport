@@ -11690,6 +11690,9 @@ async function handleMessage(message) {
       case 'forceresult':
         await handleForceResult(message, args);
         break;
+      case 'brawler':
+        await handleBrawlerFixCommand(message, args);
+        break;
       case 'unbanpl':
         await handleUnbanPlCommand(message);
         break;
@@ -11872,6 +11875,44 @@ async function handleUnlockNoShowCommand(message) {
   return reply(wasLocked
     ? `✅ Lock removed for <@${target.id}>, they can join the queue again.`
     : `ℹ️ <@${target.id}> had no active lock (the lock is cleared anyway).`);
+}
+
+// !brawler <match> <nom> [@joueur] : corrige un brawler mal lu et recalcule les notes (aucun effet sur les AP)
+async function handleBrawlerFixCommand(message, args) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  const usage = 'Usage: `!brawler <match> <brawler>` (staff: add `@player`)';
+  const matchId = Number(String(args[0] || '').replace('#', ''));
+  const name = args.slice(1).filter((a) => !a.startsWith('<@')).join(' ');
+  const brawler = require('./draft').resolveBrawler(name);
+  if (!matchId || !name) return reply(usage);
+  if (!brawler) return reply(`❌ Unknown brawler: ${name.slice(0, 30)}`);
+  const target = message.mentions.users.first()?.id || message.author.id;
+  if (target !== message.author.id && !hasPLAdminAccess(message)) return reply('Only the staff can fix another player.');
+
+  const { data: rows, error } = await supabase.from('ath_match_stats')
+    .select('discord_id::text,mode,map,brawler,won,star_player,kills,deaths,damage,damage_taken,healing,objective')
+    .eq('match_id', matchId);
+  if (error) return reply('❌ Unable to read this match.');
+  if (!rows?.some((r) => r.discord_id === target)) return reply('No stats for this player in this match.');
+
+  try {
+    const rated = await athRating.recordMatch(supabase, {
+      matchId,
+      mode: rows[0].mode,
+      map: rows[0].map,
+      players: rows.map((r) => ({
+        discordId: r.discord_id, brawler: r.discord_id === target ? brawler : r.brawler, won: r.won,
+        starPlayer: r.star_player, kills: r.kills, deaths: r.deaths, damage: r.damage,
+        damageTaken: r.damage_taken, healing: r.healing, objective: r.objective
+      }))
+    });
+    const lines = [...rated].sort((a, b) => b.rating - a.rating)
+      .map((p) => `**${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler})`);
+    return reply(`✅ Match #${matchId} updated\n${lines.join('\n')}`);
+  } catch (err) {
+    errorLog('Brawler fix failed:', err?.message || err);
+    return reply('❌ Unable to save the correction.');
+  }
 }
 
 // !unstuck @joueur : libère un joueur bloqué (« déjà en match » / draft) sans toucher aux matchs en cours
