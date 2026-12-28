@@ -99,7 +99,7 @@ async function runDraft(channel, players) {
 
 const REASONS = { toxic: 'Insults or toxicity', quit: 'Left or stopped playing', sabotage: 'Played to lose', cheat: 'Cheating' };
 const DAY_MS = 24 * 60 * 60 * 1000;
-const CROWN_PAIR_DAYS = 14;
+const CROWN_PAIR_DAYS = 3;
 const button = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
 const menu = (id, options) => new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(id).addOptions(options));
 
