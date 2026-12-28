@@ -6,11 +6,12 @@ const DAY = 24 * HOUR;
 
 const LIMITS = {
   sameStatsColumns: 4,      // colonnes identiques à un ancien match = capture recyclée
-  groupSize: 4,             // « même groupe » : au moins 4 joueurs en commun
-  freeMatchesPerDay: 3,     // gains pleins pour les 3 premiers matchs du groupe sur 24 h
+  groupSize: 5,             // gains réduits : au moins 5 joueurs en commun (réglé pour 10-15 actifs)
+  freeMatchesPerDay: 5,     // gains pleins pour les 5 premiers matchs du groupe sur 24 h
   repeatGainFactor: 0.5,
   alertDays: 7,
-  alertMatches: 5,          // matchs du même groupe (celui-ci compris)
+  alertGroupSize: 6,        // alerte : exactement les 6 mêmes joueurs
+  alertMatches: 5,          // matchs de ces 6 joueurs (celui-ci compris)
   alertFlips: 3,            // changements de camp gagnant entre ces matchs
   fastResultMs: 2 * 60 * 1000
 };
@@ -92,7 +93,7 @@ function alertReasons(history, current, { createdAt, postedAt }) {
   const players = playersOf(current);
   const reasons = [];
 
-  const group = [...history.filter((m) => shared(m, players).length >= LIMITS.groupSize), current];
+  const group = [...history.filter((m) => shared(m, players).length >= LIMITS.alertGroupSize), current];
   const winners = group.map(winnersOf).filter(Boolean);
   // Le camp gagnant « change » quand il partage au plus 1 joueur avec le précédent
   const flips = winners.slice(1)
