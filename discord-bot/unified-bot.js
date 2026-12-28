@@ -9683,9 +9683,9 @@ async function applyMatchOutcomeNow(state, outcome, userId) {
 const handleDodgeReview = createDodgeReview({
   isStaff: (interaction) => hasPLAdminAccess(interaction),
   getPlayersOfMatch: async (matchId) => {
-    const { data, error } = await supabase.from('matches').select('team1_ids,team2_ids').eq('id', matchId).single();
+    const { data, error } = await supabase.from('matches').select('team1_ids::text,team2_ids::text').eq('id', matchId).single();
     if (error) throw new Error(error.message);
-    return [...(data.team1_ids || []), ...(data.team2_ids || [])].map(String);
+    return [...antiWintrade.idList(data.team1_ids), ...antiWintrade.idList(data.team2_ids)];
   },
   // Même file d'attente que les résultats : les AP ne sont jamais écrits en parallèle
   penalize: (discordId) => queueRatingWrite(async () => {

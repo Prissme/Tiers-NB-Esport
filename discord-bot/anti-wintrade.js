@@ -55,14 +55,16 @@ async function findRecycledScreen(supabase, { matchId, players, pending = [] }) 
 }
 
 // ---------- Historique d'un groupe ----------
-const playersOf = (match) => [...(match.team1_ids || []), ...(match.team2_ids || [])].map(String);
+// Les ID Discord dépassent la précision des nombres JS : les colonnes sont lues en texte (« {1,2,3} »)
+const idList = (value) => (Array.isArray(value) ? value.map(String) : String(value ?? '').match(/\d+/g) || []);
+const playersOf = (match) => [...idList(match.team1_ids), ...idList(match.team2_ids)];
 const shared = (match, players) => playersOf(match).filter((id) => players.includes(id));
 
 // Matchs terminés de la période où au moins un de ces joueurs était présent, du plus ancien au plus récent.
 // Filtre fait ici : il ne dépend pas du type des colonnes team1_ids / team2_ids.
 async function recentMatches(supabase, { matchId, players, sinceMs, now = Date.now() }) {
   const { data, error } = await supabase.from('matches')
-    .select('id,team1_ids,team2_ids,winner,completed_at')
+    .select('id,team1_ids::text,team2_ids::text,winner,completed_at')
     .eq('status', 'completed')
     .gte('completed_at', new Date(now - sinceMs).toISOString())
     .neq('id', matchId)
@@ -83,8 +85,8 @@ function repeatPlayers(history, players, now = Date.now()) {
 
 const winnersOf = (match) => {
   const winner = String(match.winner);
-  if (winner === 'blue' || winner === 'team1') return (match.team1_ids || []).map(String);
-  if (winner === 'red' || winner === 'team2') return (match.team2_ids || []).map(String);
+  if (winner === 'blue' || winner === 'team1') return idList(match.team1_ids);
+  if (winner === 'red' || winner === 'team2') return idList(match.team2_ids);
   return null;
 };
 
@@ -123,4 +125,4 @@ function reduceGains(updates, changes, repeaters) {
   return reduced;
 }
 
-module.exports = { LIMITS, DAY, sameColumns, findRecycledScreen, recentMatches, repeatPlayers, alertReasons, reduceGains };
+module.exports = { idList, LIMITS, DAY, sameColumns, findRecycledScreen, recentMatches, repeatPlayers, alertReasons, reduceGains };

@@ -6,6 +6,7 @@ const {
   MessageFlags, ComponentType
 } = require('discord.js');
 const { RULES, pickCaptains, PICK_ORDER } = require('./ascension');
+const { idList } = require('./anti-wintrade');
 
 // Confirmation de présence : 6 joueurs, 1 minute. Renvoie ceux qui n'ont pas répondu.
 async function runReadyCheck(channel, players) {
@@ -214,8 +215,8 @@ async function handleAppealDecision(interaction, supabase, hooks, action, sancti
 
   const { data: sanction } = await supabase.from('ath_sanctions').select('match_id').eq('id', Number(sanctionId)).maybeSingle();
   if (!sanction) return private_('Sanction not found.');
-  const { data: match } = await supabase.from('matches').select('team1_ids,team2_ids').eq('id', sanction.match_id).maybeSingle();
-  if ([...(match?.team1_ids || []), ...(match?.team2_ids || [])].includes(interaction.user.id)) {
+  const { data: match } = await supabase.from('matches').select('team1_ids::text,team2_ids::text').eq('id', sanction.match_id).maybeSingle();
+  if ([...idList(match?.team1_ids), ...idList(match?.team2_ids)].includes(interaction.user.id)) {
     return private_('You played this match: ask another staff member.');
   }
 
@@ -289,17 +290,18 @@ async function handleCrown(interaction, supabase, hooks) {
   };
 
   const { data: match, error } = await supabase
-    .from('matches').select('team1_ids,team2_ids,status,completed_at').eq('id', matchId).single();
+    .from('matches').select('team1_ids::text,team2_ids::text,status,completed_at').eq('id', matchId).single();
   // Un match annulé se signale, mais ne donne pas de 👑
   const allowed = action === 'crown' || action === 'give' ? ['completed'] : ['completed', 'cancelled'];
   if (error || !allowed.includes(match?.status)) return answer('Match not found.');
-  const players = [...match.team1_ids, ...match.team2_ids];
+  const teams = [idList(match.team1_ids), idList(match.team2_ids)];
+  const players = teams.flat();
   if (!players.includes(interaction.user.id)) return answer("You didn't play this match.");
   if (Date.now() - Date.parse(match.completed_at) > DAY_MS) return answer('This match is more than 24 hours old.');
 
   if (action === 'crown' || action === 'report') {
     // En MP, il n'y a pas de serveur dans l'interaction
-    const options = await playerOptions(interaction.guild || hooks.getGuild(), [match.team1_ids, match.team2_ids], interaction.user.id);
+    const options = await playerOptions(interaction.guild || hooks.getGuild(), teams, interaction.user.id);
     return action === 'crown'
       ? answer('Who deserves your 👑?', [menu(`asc:give:${matchId}`, options)])
       : answer('Who do you want to report? You need proof. False reports cost 15 Honor.', [menu(`asc:who:${matchId}`, options)]);
