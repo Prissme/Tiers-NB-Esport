@@ -887,7 +887,30 @@ async function formatPLQueueDetails(queue) {
 const PL_QUEUE_MSG_CLEANUP_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 const lastQueueMsgCleanupAtByGuild = new Map();
 
-async function sendOrUpdateQueueMessage(guildContext, channel) {
+// Mise à jour de l'embed de file : rendu lourd (Python) faite en arrière-plan.
+// Les appels s'enchaînent sans bloquer l'interaction ; plusieurs demandes rapprochées
+// se regroupent en un seul rendu, avec l'état le plus récent de la file.
+let queueUpdateScheduled = false;
+let queueUpdateArgs = null;
+let queueUpdateChain = Promise.resolve();
+
+function sendOrUpdateQueueMessage(guildContext, channel) {
+  if (!guildContext) return Promise.resolve(null);
+  queueUpdateArgs = { guildContext, channel };
+  if (!queueUpdateScheduled) {
+    queueUpdateScheduled = true;
+    queueUpdateChain = queueUpdateChain
+      .then(async () => {
+        queueUpdateScheduled = false;
+        const { guildContext: g, channel: c } = queueUpdateArgs;
+        await sendOrUpdateQueueMessageNow(g, c);
+      })
+      .catch((err) => errorLog('Queue message update failed:', err?.message || err));
+  }
+  return Promise.resolve(null);
+}
+
+async function sendOrUpdateQueueMessageNow(guildContext, channel) {
   if (!guildContext) {
     return null;
   }
@@ -898,18 +921,16 @@ async function sendOrUpdateQueueMessage(guildContext, channel) {
   }
 
   const primaryQueue = getPLQueueByIndex(guildContext.id, 1);
-  const primaryDetails = await formatPLQueueDetails(primaryQueue);
+  const profiles = primaryQueue.length
+    ? await performanceStores.playerStore.getPlayersByDiscordIds(primaryQueue.map((id) => id.toString()))
+    : new Map();
+  const players = await Promise.all(primaryQueue.map((id) => buildCardPlayer(guildContext, id, profiles)));
+  const file = { attachment: await renderQueueStill(players, MATCH_SIZE), name: 'queue.png' };
 
-  const descriptionFr = [
-    `Players in queue: **${primaryQueue.length}/${MATCH_SIZE}**`,
-    primaryDetails.en
-  ].join('\n');
-
+  // Seule l'image de !queue est affichée, couleur ambrée
   const embed = new EmbedBuilder()
-    .setTitle('Ascension To Heaven')
-    .setDescription(descriptionFr)
-    .setColor(0x3498db)
-    .setTimestamp(new Date());
+    .setColor(0xf5a623)
+    .setImage('attachment://queue.png');
 
   const components = [
     new ActionRowBuilder().addComponents(
@@ -930,7 +951,7 @@ async function sendOrUpdateQueueMessage(guildContext, channel) {
   if (storedMessageId) {
     try {
       queueMessage = await targetChannel.messages.fetch(storedMessageId);
-      await queueMessage.edit({ embeds: [embed], components });
+      await queueMessage.edit({ embeds: [embed], components, files: [file], attachments: [] });
     } catch (err) {
       warn('Unable to edit existing PL queue message, creating a new one:', err?.message || err);
       queueMessage = null;
@@ -955,7 +976,7 @@ async function sendOrUpdateQueueMessage(guildContext, channel) {
         const staleMessages = recentMessages.filter(
           (message) =>
             message.author.id === botId &&
-            message.embeds?.[0]?.title === embed.data.title &&
+            message.components?.[0]?.components?.some((c) => c.customId === 'pl_queue_join') &&
             message.id !== storedMessageId
         );
 
@@ -965,7 +986,7 @@ async function sendOrUpdateQueueMessage(guildContext, channel) {
       }
     }
 
-      queueMessage = await targetChannel.send({ embeds: [embed], components });
+      queueMessage = await targetChannel.send({ embeds: [embed], components, files: [file] });
       plData.queueMessageIdByGuild[guildContext.id] = queueMessage.id;
     }
 
@@ -1382,10 +1403,11 @@ async function expireQueue() {
   if (!expired.length) return;
   await removePlayersFromRuntimePlQueue(guild.id, expired);
   await sendOrUpdateQueueMessage(guild, plQueueChannel);
-  await plQueueChannel?.send({
-    content: `⌛ ${expired.map((id) => `<@${id}>`).join(' ')}: removed from the queue after 30 minutes. Type \`!join\` to come back.`,
-    allowedMentions: { users: expired }
-  });
+  // Avis envoyé en MP : le salon de matchmaking reste propre
+  await Promise.allSettled(expired.map(async (id) => {
+    const user = await client.users.fetch(id);
+    await user.send('⌛ You were removed from the Ascension To Heaven queue after 30 minutes. Type `!join` in the server to come back.');
+  }));
 }
 
 async function remindDisputes() {
@@ -4890,7 +4912,13 @@ function buildPrivateMatchEmbed(state) {
   return embed;
 }
 
+// Embed réduit à l'image de la carte de match (les deux équipes)
+function buildMatchImageEmbed(fileName = 'match.gif') {
+  return new EmbedBuilder().setColor(0xffc300).setImage(`attachment://${fileName}`);
+}
+
 function buildMatchEmbed(state, resultSummary = null) {
+  if (!resultSummary) return buildMatchImageEmbed();
   const { matchId, primaryMap, mapChoices = [], teams, createdAt, votes, timeoutAt } = state;
   const votesRequired = getVotesRequired(state);
   const mapTitle = primaryMap
@@ -5978,9 +6006,9 @@ async function attachMatchCard(sentMessage, cardGuild, state) {
     teams: { blue: await team(state.teams.blue), red: await team(state.teams.red) }
   };
   const still = await renderMatchCard(match, true);
-  await sentMessage.edit({ files: [{ attachment: still, name: 'match.png' }], attachments: [] });
+  await sentMessage.edit({ embeds: [buildMatchImageEmbed('match.png')], files: [{ attachment: still, name: 'match.png' }], attachments: [] });
   const gif = await renderMatchCard(match);
-  await sentMessage.edit({ files: [{ attachment: gif, name: 'match.gif' }], attachments: [] });
+  await sentMessage.edit({ embeds: [buildMatchImageEmbed('match.gif')], files: [{ attachment: gif, name: 'match.gif' }], attachments: [] });
 }
 
 async function handleQueueCommand(message) {
@@ -5998,20 +6026,11 @@ async function handleQueueCommand(message) {
       ? await performanceStores.playerStore.getPlayersByDiscordIds(queue.map((id) => id.toString()))
       : new Map();
     const players = await Promise.all(queue.map((id) => buildCardPlayer(message.guild, id, profiles)));
-    const ready = cachedQueueCard(players, MATCH_SIZE);
-    const sent = await message.reply({
-      files: [ready
-        ? { attachment: ready, name: 'queue.gif' }
-        : { attachment: await renderQueueStill(players, MATCH_SIZE), name: 'queue.png' }],
+    // Image fixe seulement : l'animation en arrière-plan ralentissait les commandes suivantes
+    await message.reply({
+      files: [{ attachment: await renderQueueStill(players, MATCH_SIZE), name: 'queue.png' }],
       allowedMentions: { repliedUser: false }
     });
-    if (!ready) {
-      // L'animation remplace l'image fixe dès qu'elle est prête
-      runInBackground('Queue animation', async () => {
-        const gif = await renderQueueCard(players, MATCH_SIZE);
-        await sent.edit({ files: [{ attachment: gif, name: 'queue.gif' }], attachments: [] });
-      });
-    }
   } catch (err) {
     errorLog('Queue card failed:', err?.message || err);
     await message.reply({
@@ -6058,14 +6077,10 @@ async function handleProfileCommand(message) {
       progress: next ? (ap - floor) / (next.min - floor) : 1
     };
 
-    const still = await renderProfileCard(profile, true);
-    const sent = await message.reply({
-      files: [{ attachment: still, name: 'profile.png' }],
+    // Image fixe seulement : l'animation en arrière-plan ralentissait les commandes suivantes
+    await message.reply({
+      files: [{ attachment: await renderProfileCard(profile, true), name: 'profile.png' }],
       allowedMentions: { repliedUser: false }
-    });
-    runInBackground('Profile animation', async () => {
-      const gif = await renderProfileCard(profile);
-      await sent.edit({ files: [{ attachment: gif, name: 'profile.gif' }], attachments: [] });
     });
   } catch (err) {
     errorLog('Profile card failed:', err?.message || err);
@@ -6174,6 +6189,8 @@ async function handleRanksCommand(message) {
   }
 
   const buildRanksEmbed = (pageIndex) => {
+    // Image seule quand elle est disponible ; sinon repli sur l'embed texte
+    if (pathImage) return new EmbedBuilder().setColor(0xf5a623).setImage('attachment://ranks-path.png');
     const page = rankPages[pageIndex] || [];
     const pageLabel = localizeText(
       {
