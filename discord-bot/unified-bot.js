@@ -11675,6 +11675,12 @@ async function handleMessage(message) {
       case 'forceresult':
         await handleForceResult(message, args);
         break;
+      case 'unbanpl':
+        await handleUnbanPlCommand(message);
+        break;
+      case 'unlocknoshow':
+        await handleUnlockNoShowCommand(message);
+        break;
       case 'aide':
       case 'help':
         await handleHelpCommand(message, args);
@@ -11813,6 +11819,38 @@ async function resolveFromScreen(state, winner, userId, reply) {
 }
 
 // Secours quand la capture est refusée : admin qui n'a PAS joué le match
+// !unbanpl @joueur : retire le bannissement de file (ex. après un dodge) — admins PL uniquement
+async function handleUnbanPlCommand(message) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  if (!hasPLAdminAccess(message)) return;
+  const target = message.mentions.users.first();
+  if (!target) return reply('Usage: `!unbanpl @player`');
+  const wasBanned = getPLBanRemainingMs(target.id) > 0;
+  await removeRuntimePlBan(target.id);
+  return reply(wasBanned
+    ? `✅ <@${target.id}> can join the queue again.`
+    : `ℹ️ <@${target.id}> was not banned from the queue.`);
+}
+
+// !unlocknoshow @joueur : lève le verrou de file (no-show ou dodge) avant la fin de noShowLockMin
+async function handleUnlockNoShowCommand(message) {
+  const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
+  if (!hasPLAdminAccess(message)) return;
+  const target = message.mentions.users.first();
+  if (!target) return reply('Usage: `!unlocknoshow @player`');
+  const wasLocked = getQueueLockRemainingMs(target.id) > 0;
+  dodgeQueueLocks.delete(target.id);
+  const { error } = await supabase.from('players').update({ locked_until: null }).eq('discord_id', target.id);
+  if (error) {
+    warn('Unable to clear queue lock:', error.message);
+    return reply('❌ Unable to remove the lock right now.');
+  }
+  performanceStores.playerStore.invalidatePlayer(target.id);
+  return reply(wasLocked
+    ? `✅ Lock removed for <@${target.id}>, they can join the queue again.`
+    : `ℹ️ <@${target.id}> had no active lock (the lock is cleared anyway).`);
+}
+
 async function handleForceResult(message, args) {
   const reply = (content) => message.reply({ content, allowedMentions: { parse: [], repliedUser: false } });
   if (!hasPLAdminAccess(message)) return;
