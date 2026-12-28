@@ -1,5 +1,5 @@
 """Carte animée de la file Ascension To Heaven : python3 render_queue.py in.json out.gif"""
-import glob, json, math, os, random, sys, tempfile
+import glob, json, math, os, random, re, sys, tempfile
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 W, H, FRAMES, SCALE = 1200, 760, 18, 0.75
@@ -37,6 +37,10 @@ def fit(draw, text, size, width, smallest=18):
         text = text[:-2] + '…'
     return text, f
 
+def short(name):
+    # tous les comptes s'appellent « ATH … » : le préfixe mange la place et donne la même initiale
+    return re.sub(r'^ATH\s+(?=\S)', '', str(name or ''), flags=re.I)
+
 def avatar(path, name, color, size):
     s = 3
     big = size * s
@@ -44,7 +48,7 @@ def avatar(path, name, color, size):
         face = Image.open(path).convert('RGBA').resize((big, big), Image.LANCZOS)
     except (OSError, TypeError, AttributeError):
         face = gradient((big, big), ((0, (176, 104, 80)), (1, (84, 40, 52))))
-        ImageDraw.Draw(face).text((big / 2, big / 2), name[:1].upper(), font=font(big // 2, name[:1]), fill=WHITE, anchor='mm')
+        ImageDraw.Draw(face).text((big / 2, big / 2), short(name)[:1].upper(), font=font(big // 2, short(name)[:1]), fill=WHITE, anchor='mm')
     full = big + 16 * s
     ring = Image.new('RGBA', (full, full), color + (0,))
     d = ImageDraw.Draw(ring)
@@ -261,7 +265,7 @@ def card(player):
     face = avatar(player.get('avatar'), player.get('name') or '?', color, 112)
     im.alpha_composite(face, (CARD_W // 2 - face.width // 2, 22))
     d = ImageDraw.Draw(im)
-    name, nf = fit(d, player.get('name') or 'Player', 23, CARD_W - 20, 14)
+    name, nf = fit(d, short(player.get('name')) or 'Player', 26, CARD_W - 20, 17)
     d.text((CARD_W / 2, 180), name, font=nf, fill=WHITE, anchor='mm')
     flourish_y = 206
     d.line((46, flourish_y, CARD_W - 46, flourish_y), fill=GOLD, width=1)

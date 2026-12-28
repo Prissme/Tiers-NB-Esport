@@ -11,6 +11,8 @@ const TAKEN_NAME = '❌ Another player already uses this name. Pick a different 
 const ROLE_NAME = 'ATH Player';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+// Frein aux smurfs : un compte Discord tout neuf ne peut pas s'inscrire
+const MIN_ACCOUNT_DAYS = Number(process.env.MIN_ACCOUNT_DAYS || 30);
 const pending = new Map(); // id Discord -> profil lu, en attente de confirmation
 
 const slashCommands = [{
@@ -83,6 +85,10 @@ function ensureRole(guild) {
 
 async function handleCommand(interaction, { supabase }) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const ageDays = (Date.now() - interaction.user.createdTimestamp) / 86_400_000;
+  if (ageDays < MIN_ACCOUNT_DAYS) {
+    return interaction.editReply(`❌ Your Discord account must be at least ${MIN_ACCOUNT_DAYS} days old to register.`);
+  }
   const image = interaction.options.getAttachment('profile', true);
   if (!image.contentType?.startsWith('image/') || image.size > MAX_IMAGE_BYTES) {
     return interaction.editReply('❌ Send an image under 8 MB.');

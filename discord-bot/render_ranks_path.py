@@ -319,11 +319,11 @@ def card_texts(img, ranks, cur):
     for k, rank in enumerate(ranks):
         x, top = CARD_X[k], CARD_TOP[k]
         name = str(rank["name"])
-        d.text((x, top + 1), str(k + 1), font=serif(27), fill=PALE, anchor="mm")
-        spaced(d, x, top + 66, name.upper(), serif(25), RANKS.get(name, PALE), 3)
+        d.text((x, top + 1), str(k + 1), font=serif(30), fill=PALE, anchor="mm")
+        spaced(d, x, top + 66, name.upper(), serif(28), RANKS.get(name, PALE), 2)
         d.line((x - 42, top + 92, x + 42, top + 92), fill=GOLD, width=1)
         diamond(d, x, top + 92, 5)
-        d.text((x, top + 117), str(rank["label"]), font=serif(19), fill=PALE, anchor="mm")
+        d.text((x, top + 117), str(rank["label"]), font=serif(24), fill=PALE, anchor="mm")
 
 
 def here_marker(img, cur, text):
@@ -331,10 +331,10 @@ def here_marker(img, cur, text):
         return
     x, y = CARD_X[cur], CARD_TOP[cur] + CARD_H + 24
     d = ImageDraw.Draw(img)
-    half = max(62, (sum(d.textlength(ch, font=serif(18)) for ch in text) + 3 * len(text)) / 2 + 14)
+    half = max(62, (sum(d.textlength(ch, font=serif(22)) for ch in text) + 3 * len(text)) / 2 + 14)
     diamond(d, x, y - 17, 6)
     d.rounded_rectangle((x - half, y - 14, x + half, y + 14), 14, fill=NAVY, outline=GOLD, width=2)
-    spaced(d, x, y, text, serif(18), PALE, 3)
+    spaced(d, x, y, text, serif(22), PALE, 3)
 
 
 def header(img, title, subtitle):
@@ -369,7 +369,7 @@ def footer(img, text, ap, cur, names):
     soft_shadow(img, part)
     d = ImageDraw.Draw(img)
     has_bar = ap is not None and cur is not None
-    size = 27
+    size = 34
     while d.textlength(text, font=serif(size)) > x1 - x0 - 60 and size > 18:
         size -= 1
     d.text((W / 2, y0 + 31 if has_bar else (y0 + y1) / 2), text, font=serif(size), fill=PALE, anchor="mm")
@@ -384,8 +384,8 @@ def footer(img, text, ap, cur, names):
                                 fill=RANKS.get(names[cur], GOLD))
         if high != low:
             mid = (by0 + by1) / 2
-            d.text((bx0 - 14, mid), str(low), font=serif(18), fill=GOLD, anchor="rm")
-            d.text((bx1 + 14, mid), str(high), font=serif(18), fill=GOLD, anchor="lm")
+            d.text((bx0 - 14, mid), str(low), font=serif(24), fill=GOLD, anchor="rm")
+            d.text((bx1 + 14, mid), str(high), font=serif(24), fill=GOLD, anchor="lm")
     flourish(d, W / 2, 740, PALE)
 
 

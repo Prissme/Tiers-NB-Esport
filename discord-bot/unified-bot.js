@@ -437,6 +437,8 @@ let logChannel = null;
 let plQueueChannel = null;
 let tierSyncInterval = null;
 let heavenSyncInterval = null;
+let queueExpiryInterval = null;
+let disputeReminderInterval = null;
 let botStarted = false;
 let supportsShieldColumns = true;
 
@@ -1352,11 +1354,49 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
   }
 }
 
+const QUEUE_MAX_WAIT_MS = 30 * 60 * 1000;
+const DISPUTE_REMINDER_MS = 30 * 60 * 1000;
+
+// Les joueurs qui attendent depuis 30 minutes sont retirés : moins d'absents au ready check
+async function expireQueue() {
+  if (!guild) return;
+  await ensureRuntimePlQueueLoaded(guild.id);
+  const { data, error } = await supabase
+    .from('runtime_pl_queue').select('user_id').eq('guild_id', guild.id)
+    .lt('joined_at', new Date(Date.now() - QUEUE_MAX_WAIT_MS).toISOString());
+  if (error) throw new Error(error.message);
+  const queue = getPLQueue(guild.id);
+  const expired = (data || []).map((row) => row.user_id).filter((id) => queue.includes(id));
+  if (!expired.length) return;
+  await removePlayersFromRuntimePlQueue(guild.id, expired);
+  await sendOrUpdateQueueMessage(guild, plQueueChannel);
+  await plQueueChannel?.send({
+    content: `⌛ ${expired.map((id) => `<@${id}>`).join(' ')}: removed from the queue after 30 minutes. Type \`!join\` to come back.`,
+    allowedMentions: { users: expired }
+  });
+}
+
+async function remindDisputes() {
+  const open = [...activeMatches.values()].filter((state) => state.claim?.disputedBy);
+  if (!open.length) return;
+  const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
+  await channel.send({
+    content: `<@&${PL_ADMIN_ROLE_ID}> contested results waiting: ${open.map((state) => `#${state.matchId}`).join(', ')}. Use \`!forceresult <id> blue|red\` or \`/cancelmatch\`.`,
+    allowedMentions: { roles: [PL_ADMIN_ROLE_ID] }
+  });
+}
+
 // Absents : retirés de la file et pénalisés. Présents : ils gardent leur place en tête.
 async function handleNoShow(guildId, queue, { missing, confirmed }) {
   await removePlayersFromRuntimePlQueue(guildId, missing.map((p) => p.discordId));
   // removePlayersFromRuntimePlQueue remplace le tableau en cache : on repart du tableau courant
   getPLQueue(guildId).unshift(...confirmed.map((p) => p.discordId));
+  if (confirmed.length) {
+    const { error: refreshError } = await supabase.from('runtime_pl_queue')
+      .update({ joined_at: new Date().toISOString() })
+      .eq('guild_id', guildId).in('user_id', confirmed.map((p) => p.discordId));
+    if (refreshError) warn('Unable to refresh queue time:', refreshError.message);
+  }
 
   for (const player of missing) {
     const { error } = await supabase.rpc('adjust_honor', {
@@ -11134,6 +11174,19 @@ async function onReady(readyClient) {
     supabase.rpc('drift_honor').then(({ error }) => error && warn('Honor drift failed:', error.message));
     syncHeaven().catch((err) => warn('Heaven sync failed:', err?.message || err));
   }, HEAVEN_SYNC_INTERVAL_MS);
+
+  if (queueExpiryInterval) {
+    clearInterval(queueExpiryInterval);
+  }
+  queueExpiryInterval = setInterval(() => {
+    expireQueue().catch((err) => warn('Queue expiry failed:', err?.message || err));
+  }, 60 * 1000);
+  if (disputeReminderInterval) {
+    clearInterval(disputeReminderInterval);
+  }
+  disputeReminderInterval = setInterval(() => {
+    remindDisputes().catch((err) => warn('Dispute reminder failed:', err?.message || err));
+  }, DISPUTE_REMINDER_MS);
 
   // Restauration de l'état PL — timeout 20s pour ne jamais bloquer
   log('[onReady] Démarrage restorePLState...');
