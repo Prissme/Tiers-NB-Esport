@@ -7,7 +7,20 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const pngCache = new Map();
+const PNG_CACHE_MAX = 60;
+
 function renderRanksPathPng(payload) {
+  const key = JSON.stringify(payload);
+  if (pngCache.has(key)) return Promise.resolve(pngCache.get(key));
+  return renderPngUncached(payload).then((png) => {
+    pngCache.set(key, png);
+    if (pngCache.size > PNG_CACHE_MAX) pngCache.delete(pngCache.keys().next().value);
+    return png;
+  });
+}
+
+function renderPngUncached(payload) {
   return new Promise((resolve, reject) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ranks-path-'));
     const input = path.join(tmp, 'in.json');
