@@ -99,6 +99,7 @@ async function runDraft(channel, players) {
 
 const REASONS = { toxic: 'Insults or toxicity', quit: 'Left or stopped playing', sabotage: 'Played to lose', cheat: 'Cheating' };
 const DAY_MS = 24 * 60 * 60 * 1000;
+const CROWN_PAIR_DAYS = 14;
 const button = (id, label, style) => new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
 const menu = (id, options) => new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId(id).addOptions(options));
 
@@ -185,13 +186,29 @@ async function handleCrown(interaction, supabase, hooks) {
   }
 
   if (action !== 'give') return answer('Unknown action.');
+  const receiverId = interaction.values[0];
+  const { data: recent, error: logError } = await supabase.from('ath_crown_log')
+    .select('id').eq('giver_id', interaction.user.id).eq('receiver_id', receiverId)
+    .gte('created_at', new Date(Date.now() - CROWN_PAIR_DAYS * DAY_MS).toISOString()).limit(1);
+  if (logError) {
+    console.error('[ATH] ath_crown_log illisible (migration appliquée ?) :', logError.message);
+    return answer('❌ Unable to save your 👑.');
+  }
+  // La couronne du match n'est pas consommée : le joueur peut choisir quelqu'un d'autre
+  if (recent?.length) {
+    return answer(`You already gave a 👑 to this player in the last ${CROWN_PAIR_DAYS} days. Press "Give my 👑" again and pick someone else.`);
+  }
+
   const { data: points, error: rpcError } = await supabase.rpc('give_crown', {
-    p_match_id: Number(matchId), p_giver: interaction.user.id, p_receiver: interaction.values[0]
+    p_match_id: Number(matchId), p_giver: interaction.user.id, p_receiver: receiverId
   });
   if (rpcError) return answer('❌ Unable to save your 👑.');
   if (points === -1) return answer('You already gave your 👑 for this match.');
   if (points < 0) return answer('This 👑 cannot be given.');
-  if (points > 0) hooks.onHonorChange?.(interaction.values[0]);
+  const { error: saveError } = await supabase.from('ath_crown_log')
+    .insert({ match_id: Number(matchId), giver_id: interaction.user.id, receiver_id: receiverId });
+  if (saveError) console.error('[ATH] couronne non journalisée :', saveError.message);
+  if (points > 0) hooks.onHonorChange?.(receiverId);
   return answer('👑 Sent!');
 }
 

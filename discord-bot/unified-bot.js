@@ -451,6 +451,7 @@ const { renderRanksPathPng } = require('./ranks-path');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
 const { verifyScreen } = require('./match-result');
+const antiWintrade = require('./anti-wintrade');
 const { createContest } = require('./result-contest');
 const resultContest = createContest({
   getMatch: (matchId) => activeMatches.get(matchId),
@@ -9433,6 +9434,18 @@ async function applyMatchOutcome(state, outcome, userId) {
 
   const { updates, changes, shieldLogLines } = computePlRatings(state, outcome);
 
+  // Même groupe encore et encore : les gains d'AP sont réduits
+  const lobby = [...state.teams.blue, ...state.teams.red].map((p) => String(p.discordId));
+  let history = [];
+  try {
+    history = await antiWintrade.recentMatches(supabase, {
+      matchId: state.matchId, players: lobby, sinceMs: antiWintrade.LIMITS.alertDays * antiWintrade.DAY
+    });
+  } catch (err) {
+    warn('Anti-wintrade: unable to read match history:', err?.message || err);
+  }
+  const reduced = antiWintrade.reduceGains(updates, changes, antiWintrade.repeatPlayers(history, lobby));
+
   // Une seule transaction : impossible de compter deux fois le même résultat
   const { data: applied, error: applyError } = await supabase.rpc('apply_ascension_result', {
     p_match_id: Number(state.matchId), p_winner: outcome, p_rows: updates
@@ -9458,6 +9471,28 @@ async function applyMatchOutcome(state, outcome, userId) {
   const crownChannel = matchChannel?.isTextBased() ? matchChannel : plQueueChannel;
   if (crownChannel) {
     runInBackground('Crown prompt', () => crownChannel.send(ascensionUi.crownPrompt(state.matchId)));
+  }
+
+  if (reduced.length && crownChannel) {
+    runInBackground('Repeat group notice', () => crownChannel.send({
+      content: `♻️ Match #${state.matchId}: reduced AP gain for ${reduced.map((p) => `<@${p.discordId}>`).join(', ')} (same group more than ${antiWintrade.LIMITS.freeMatchesPerDay} times in 24 h).`,
+      allowedMentions: { parse: [] }
+    }));
+  }
+
+  const reasons = antiWintrade.alertReasons(history, {
+    team1_ids: state.teams.blue.map((p) => p.discordId),
+    team2_ids: state.teams.red.map((p) => p.discordId),
+    winner: outcome
+  }, { createdAt: state.createdAt, postedAt: state.claim?.postedAt });
+  if (reasons.length) {
+    runInBackground('Wintrade alert', async () => {
+      const channel = await client.channels.fetch(process.env.REPORT_CHANNEL_ID || LOG_CHANNEL_ID);
+      await channel.send({
+        content: `🕵️ Match #${state.matchId} to review: ${reasons.join('; ')}.\nPlayers: ${lobby.map((id) => `<@${id}>`).join(' ')}\nThe result was applied, nothing else is sanctioned automatically.`,
+        allowedMentions: { parse: [] }
+      });
+    });
   }
 
   if (shieldLogLines.length > 0) {
@@ -11564,9 +11599,21 @@ async function handleScreenshot(message, state) {
       });
     }
 
+    const original = await antiWintrade.findRecycledScreen(supabase, {
+      matchId: state.matchId,
+      players: screen.players,
+      pending: [...activeMatches.values()]
+        .filter((other) => other.claim?.screen)
+        .map((other) => ({ matchId: other.matchId, players: other.claim.screen.players }))
+    });
+    if (original) {
+      await sendLogMessage(`🕵️ Match #${state.matchId}: <@${message.author.id}> sent the stats of match #${original}.`);
+      return await thinking.edit('❌ These stats already belong to another match. Send the end screen of this game, or ask the staff.');
+    }
+
     if (state.claim || state.resolved) return await thinking.edit('This match already has a verified result.');
     state.screenHash = hash;
-    await thinking.edit(await resultContest.open(state, { winner, userId: message.author.id, screen, assigned }));
+    await thinking.edit(await resultContest.open(state, { winner, userId: message.author.id, screen, assigned, postedAt: message.createdTimestamp }));
   } catch (err) {
     errorLog('Screenshot check failed:', err?.message || err);
     const text = '❌ The check failed, send the screenshot again in a minute.';
