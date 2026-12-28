@@ -337,6 +337,14 @@ function shufflePlayers(players) {
   return shuffled;
 }
 
+// Annulation et dodge : au moins 2 voix dans CHAQUE équipe, pour qu'un trio et un complice ne suffisent pas
+const VOTES_PER_TEAM = 2;
+function hasVotesFromBothTeams(state, voteSet) {
+  return [state.teams.blue, state.teams.red].every((team) =>
+    team.filter((player) => voteSet.has(player.discordId.toString())).length >= Math.min(VOTES_PER_TEAM, team.length)
+  );
+}
+
 function getVotesRequired(state = null) {
   const participantCount = state?.participants?.size;
   if (!participantCount || Number.isNaN(participantCount)) {
@@ -985,6 +993,10 @@ async function addWhiteCheckmarkReaction(message) {
 }
 
 function buildPLJoinReplyContent(joinResult) {
+  if (joinResult.reason === 'disabled') {
+    return '⛔ The Ascension To Heaven system is currently disabled.';
+  }
+
   if (joinResult.blockedByMissingPLRole) {
     return 'Register with `/register` and a screenshot of your profile before joining the queue.';
   }
@@ -1020,6 +1032,9 @@ function buildPLJoinReplyContent(joinResult) {
 
 async function addPlayerToPLQueue(userId, guildContext, options = {}) {
   const queueIndex = 1; // une seule file
+  if (!plRolesEnabled) {
+    return { added: false, reason: 'disabled', queueIndex };
+  }
   // Verrou par JOUEUR (pas par file) : un joueur ne peut avoir qu'une seule
   // tentative de join en cours, quelle que soit la file visée. Avant, le lock
   // incluait "q1"/"q2" dans sa clé, donc un `!join` et un `!join 2` presque
@@ -1360,7 +1375,8 @@ async function persistMatch(state) {
 }
 
 async function processPLQueue() {
-  if (!guild) {
+  // /disablepl : aucune nouvelle draft, même si la file est déjà pleine
+  if (!guild || !plRolesEnabled) {
     return;
   }
 
@@ -2975,6 +2991,11 @@ async function handleAdminSlashCommand(interaction) {
         content: localizeText({ fr: 'Ce match est déjà terminé.', en: 'This match is already completed.' }),
         flags: MessageFlags.Ephemeral
       });
+      return true;
+    }
+
+    if (matchState.participants.has(interaction.user.id)) {
+      await interaction.reply({ content: '❌ You played this match: ask another admin.', flags: MessageFlags.Ephemeral });
       return true;
     }
 
@@ -4867,7 +4888,7 @@ function buildMatchEmbed(state, resultSummary = null) {
       text: localizeText(
         {
           fr: 'Envoyez la capture de fin de partie (avec les stats) dans le fil du match. Annulation : {count} votes.',
-          en: 'Send the end screen (with stats) in the match thread to set the winner. Cancel needs {count} votes.'
+          en: 'Send the end screen (with stats) in the match thread to set the winner. Cancel needs {count} votes, at least 2 per team.'
         },
         { count: votesRequired }
       )
@@ -10056,6 +10077,11 @@ async function handleInteraction(interaction) {
         return;
       }
 
+      if (matchState.participants.has(interaction.user.id)) {
+        await interaction.update({ content: 'You played this match: ask another admin.', components: [] });
+        return;
+      }
+
       if (matchResolutionLocks.has(matchState.messageId)) {
         await interaction.update({
           content: localizeText({ fr: 'Le résultat est déjà en cours de validation.', en: 'The result is already being validated.' }),
@@ -10205,7 +10231,7 @@ async function handleInteraction(interaction) {
       // Un admin qui clique une 1ère fois vote normalement (comme un joueur).
       // S'il clique une 2e fois sur le même résultat, on lui demande de
       // confirmer avant de valider le match instantanément.
-      if (hasPLAdminRole && votes[outcome].has(interaction.user.id)) {
+      if (hasPLAdminRole && !isParticipant && votes[outcome].has(interaction.user.id)) {
         await interaction.reply({
           content: localizeText({
             fr: '⚠️ Confirmer la validation immédiate de ce match ?',
@@ -10266,8 +10292,7 @@ async function handleInteraction(interaction) {
       };
 
       const votesRequired = getVotesRequired(matchState);
-      const hasReachedThreshold = voteCounts[outcome] >= votesRequired;
-      const shouldResolve = hasReachedThreshold;
+      const shouldResolve = voteCounts[outcome] >= votesRequired && hasVotesFromBothTeams(matchState, votes[outcome]);
 
       if (!shouldResolve) {
         await interaction.update({
@@ -10293,6 +10318,7 @@ async function handleInteraction(interaction) {
                 needed: votesRequired
               }
             ),
+            'Cancelling also needs at least 2 votes from each team.',
             voteChangeNote
           ]
             .filter(Boolean)
@@ -10463,7 +10489,7 @@ async function handleInteraction(interaction) {
     const player = findPlayerInTeams(matchState.teams, targetId);
     const remaining = Math.max(0, DODGE_VOTES_REQUIRED - voteCount);
     let penaltyMessage = '';
-    const reachedThreshold = voteCount >= DODGE_VOTES_REQUIRED;
+    const reachedThreshold = voteCount >= DODGE_VOTES_REQUIRED && hasVotesFromBothTeams(matchState, voterSet);
 
     // Warn the targeted player before the penalty actually hits, so they
     // aren't blindsided by a sudden -30 Elo + 1h lock.
@@ -10554,6 +10580,9 @@ async function handleInteraction(interaction) {
     );
 
     const followupLines = [voteLine];
+    if (!reachedThreshold) {
+      followupLines.push('A dodge penalty needs at least 2 votes from each team.');
+    }
     if (penaltyMessage) {
       followupLines.push(penaltyMessage);
     }
