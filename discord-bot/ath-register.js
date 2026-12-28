@@ -3,6 +3,11 @@
 
 const { ActionRowBuilder, ApplicationCommandOptionType, ButtonBuilder, ButtonStyle, MessageFlags } = require('discord.js');
 
+const { looseKey } = require('./match-result');
+
+const NAME_PATTERN = /^ATH\s+\S/i; // compte dédié, renommé « ATH <pseudo> »
+const BAD_NAME = '❌ Create a new in-game account named **ATH <your name>**, then run /register with its profile.';
+const TAKEN_NAME = '❌ Another player already uses this name. Pick a different one, rename the account and run /register again.';
 const ROLE_NAME = 'ATH Player';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -10,7 +15,7 @@ const pending = new Map(); // id Discord -> profil lu, en attente de confirmatio
 
 const slashCommands = [{
   name: 'register',
-  description: 'Register for Ascension To Heaven with a screenshot of your profile',
+  description: 'Register with the profile screenshot of your new « ATH yourname » account',
   dm_permission: false,
   options: [{ name: 'profile', description: 'Screenshot of your in-game profile', type: ApplicationCommandOptionType.Attachment, required: true }]
 }];
@@ -53,6 +58,18 @@ function normalizeTag(tag) {
   return clean ? `#${clean}` : null;
 }
 
+// Même comparaison que la vérification des captures : deux noms confondus là sont refusés ici
+async function isNameTaken(supabase, name, discordId) {
+  const key = looseKey(name);
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase.from('players')
+      .select('discord_id,game_name').not('game_name', 'is', null).order('id').range(from, from + 999);
+    if (error) throw new Error(error.message);
+    if (data.some((p) => String(p.discord_id) !== discordId && looseKey(p.game_name) === key)) return true;
+    if (data.length < 1000) return false;
+  }
+}
+
 const hasRole = (member) => Boolean(member?.roles?.cache?.some((role) => role.name === ROLE_NAME));
 
 let rolePromise = null;
@@ -64,7 +81,7 @@ function ensureRole(guild) {
   return rolePromise;
 }
 
-async function handleCommand(interaction) {
+async function handleCommand(interaction, { supabase }) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const image = interaction.options.getAttachment('profile', true);
   if (!image.contentType?.startsWith('image/') || image.size > MAX_IMAGE_BYTES) {
@@ -76,6 +93,8 @@ async function handleCommand(interaction) {
   if (!profile.isProfile || !name) {
     return interaction.editReply('❌ I can\'t read a profile there. Send a full screenshot of your profile.');
   }
+  if (!NAME_PATTERN.test(name)) return interaction.editReply(BAD_NAME);
+  if (await isNameTaken(supabase, name, interaction.user.id)) return interaction.editReply(TAKEN_NAME);
   const tag = normalizeTag(profile.playerTag);
   pending.set(interaction.user.id, { name, tag });
   return interaction.editReply({
@@ -95,6 +114,9 @@ async function handleConfirm(interaction, { supabase, getOrCreatePlayer }) {
     return interaction.update({ content: 'Registration cancelled. Run /register again.', components: [] });
   }
   await interaction.deferUpdate();
+  if (await isNameTaken(supabase, profile.name, interaction.user.id)) {
+    return interaction.editReply({ content: TAKEN_NAME, components: [] });
+  }
   const member = await interaction.guild.members.fetch(interaction.user.id);
   const player = await getOrCreatePlayer(member.id, member.displayName);
   const { error } = await supabase.from('players')
@@ -116,7 +138,7 @@ async function handleInteraction(interaction, deps) {
   const isButton = interaction.isButton() && interaction.customId.startsWith('athreg:');
   if (!isCommand && !isButton) return false;
   try {
-    await (isCommand ? handleCommand(interaction) : handleConfirm(interaction, deps));
+    await (isCommand ? handleCommand(interaction, deps) : handleConfirm(interaction, deps));
   } catch (err) {
     deps.errorLog('/register :', err?.message || err);
     const payload = { content: '❌ Registration failed, try again in a moment.', components: [] };

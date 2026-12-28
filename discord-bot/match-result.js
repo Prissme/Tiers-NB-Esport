@@ -48,11 +48,11 @@ function verifyScreen(screen, teams, gameNames, map) {
   if (sides[0] !== 3 || sides[1] !== 3) return { winner: null, problems: ['Teams on the screenshot are not 3v3.'] };
 
   const { winner, problem } = botWinner(players, screen.winningTeam, assigned, teams);
-  if (winner) return { winner, problems: [] };
+  if (winner) return { winner, problems: [], assigned };
   return {
     winner: null,
     problems: [problem === 'vainqueur illisible' ? 'Victory/Defeat is unreadable.' : 'Teams do not match the draft.']
   };
 }
 
-module.exports = { verifyScreen };
+module.exports = { verifyScreen, looseKey };

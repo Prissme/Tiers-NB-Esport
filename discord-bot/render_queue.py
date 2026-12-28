@@ -346,7 +346,7 @@ def profile_scene(data):
     d = ImageDraw.Draw(fg)
     spaced(d, 282, 580, str(p.get('rank', 'Abyss')).upper(), serif(38), color, 6)
     stats = (('AP', p.get('ap')), ('RANKING', p.get('ranking')), ('HONOR', p.get('honor')),
-             ('WINS', p.get('wins')), ('LOSSES', p.get('losses')), ('STREAK', p.get('streak')))
+             ('W / L', p.get('record')), ('RATING', p.get('rating')), ('STREAK', p.get('streak')))
     for i, (label, value) in enumerate(stats):
         x, y = 450 + (i % 3) * 206, 308 + (i // 3) * 130
         d.rounded_rectangle((x, y, x + 188, y + 112), 18, fill=(92, 46, 48, 210), outline=(240, 196, 112, 120), width=1)

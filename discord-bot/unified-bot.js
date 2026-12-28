@@ -454,6 +454,7 @@ const { serializeMatch, reviveMatch } = require('./match-persistence');
 const { createHash } = require('crypto');
 const { MAP_POOL } = require('./maps');
 const athRegister = require('./ath-register');
+const athRating = require('./ath-rating');
 const draftingPlayers = new Set(); // joueurs en cours de draft
 const activeMatches = new Map();
 const pendingRoomForms = new Map();
@@ -6043,8 +6044,8 @@ async function handleProfileCommand(message) {
       ap,
       ranking: siteRanking.rank ? `#${siteRanking.rank}/${siteRanking.totalPlayers}` : '-',
       honor: player.honor ?? ascension.RULES.honorStart,
-      wins: player.wins || 0,
-      losses: player.losses || 0,
+      record: `${player.wins || 0} / ${player.losses || 0}`,
+      rating: (await athRating.averageRating(supabase, targetId))?.toFixed(1) || '-',
       streak,
       goal,
       progress: next ? (ap - floor) / (next.min - floor) : 1
@@ -11559,7 +11560,7 @@ async function handleScreenshot(message, state) {
     const screen = await analyzeEndScreen(buffer, image.contentType, undefined, { maps: MAP_POOL.map((m) => m.map) });
     const profiles = await performanceStores.playerStore.getPlayersByDiscordIds([...state.participants], { forceRefresh: true });
     const gameNames = new Map([...state.participants].map((id) => [id, profiles.get(id)?.game_name]));
-    const { winner, problems } = verifyScreen(screen, state.teams, gameNames, state.primaryMap?.map);
+    const { winner, problems, assigned } = verifyScreen(screen, state.teams, gameNames, state.primaryMap?.map);
     if (!winner) {
       return await thinking.edit({
         content: `❌ Screenshot refused:\n${problems.map((p) => `• ${p}`).join('\n')}\nSend another one, or ask the staff.`,
@@ -11570,7 +11571,9 @@ async function handleScreenshot(message, state) {
     state.screenHash = hash;
     await persistMatch(state);
     await thinking.edit(`✅ Screenshot verified: ${winner === 'blue' ? '🔵 Blue' : '🔴 Red'} wins.`);
-    await resolveFromScreen(state, winner, message.author.id, reply);
+    if (await resolveFromScreen(state, winner, message.author.id, reply)) {
+      runInBackground('Match ratings', () => publishMatchRatings(state, screen, assigned, winner));
+    }
   } catch (err) {
     errorLog('Screenshot check failed:', err?.message || err);
     const text = '❌ The check failed, send the screenshot again in a minute.';
@@ -11578,6 +11581,25 @@ async function handleScreenshot(message, state) {
   } finally {
     screenReadings.delete(state.matchId);
   }
+}
+
+// Stats de la capture : enregistrées puis notées, sans effet sur les AP
+async function publishMatchRatings(state, screen, assigned, winner) {
+  const sideOf = new Map(['blue', 'red'].flatMap((side) => state.teams[side].map((p) => [p.discordId, side])));
+  const players = screen.players.map((column, i) => ({ ...column, discordId: assigned[i], won: sideOf.get(assigned[i]) === winner }));
+  const rated = await athRating.recordMatch(supabase, {
+    matchId: state.matchId,
+    mode: state.primaryMap?.mode || screen.gameMode,
+    map: state.primaryMap?.map || screen.mapName,
+    players
+  });
+  const channel = client.channels.cache.get(state.channelId) || (await client.channels.fetch(state.channelId).catch(() => null));
+  if (!channel?.isTextBased()) return;
+  const ranked = [...rated].sort((a, b) => b.rating - a.rating);
+  const lines = ranked.map((p, i) =>
+    `${i === 0 ? '🏅' : '▫️'} **${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler}) ${p.kills ?? '?'}/${p.deaths ?? '?'}`);
+  const note = rated[0].provisional ? '\n_Provisional ratings: still learning this game mode._' : '';
+  await channel.send({ content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } });
 }
 
 // Applique un résultat une seule fois (le timeout partage le même verrou)
@@ -11590,6 +11612,7 @@ async function resolveFromScreen(state, winner, userId, reply) {
   try {
     const summary = await finalizeMatchOutcome(state, winner, userId, client);
     if (summary) await sendLogMessage([`✅ Match #${state.matchId} finished`, summary.text].join('\n'));
+    return Boolean(summary);
   } finally {
     matchResolutionLocks.delete(state.messageId);
   }

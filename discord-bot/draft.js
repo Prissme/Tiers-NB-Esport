@@ -954,6 +954,7 @@ function buildVictoryArguments(session) {
 }
 
 module.exports = {
+  SUPPORTS, MELEES, SNIPERS_POKE, DIVE_UNITS,
   ALL, META_DEFAULT, TURN, resolveBrawler, findBrawlerInText, createSession,
   getAIBans, getAvailable, getTurn, isDraftDone, applyUserBan, applyUserPick,
   runAiPicks, summarizeResult, estimateWinChance, buildVictoryArguments, refreshCommunityDraftsCache,
