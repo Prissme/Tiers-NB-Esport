@@ -11690,6 +11690,9 @@ async function handleMessage(message) {
       case 'forceresult':
         await handleForceResult(message, args);
         break;
+      case 'report':
+        await handleReportCommand(message, args);
+        break;
       case 'brawler':
         await handleBrawlerFixCommand(message, args);
         break;
@@ -11875,6 +11878,28 @@ async function handleUnlockNoShowCommand(message) {
   return reply(wasLocked
     ? `✅ Lock removed for <@${target.id}>, they can join the queue again.`
     : `ℹ️ <@${target.id}> had no active lock (the lock is cleared anyway).`);
+}
+
+// !report [match] : redonne le bouton de signalement (par défaut le dernier match joué, 24 h)
+async function handleReportCommand(message, args) {
+  const reply = (payload) => message.reply({ ...payload, allowedMentions: { parse: [], repliedUser: false } });
+  let matchId = Number(String(args[0] || '').replace('#', ''));
+  if (!matchId) {
+    const { data, error } = await supabase.from('matches')
+      .select('id,team1_ids::text,team2_ids::text')
+      .in('status', ['completed', 'cancelled'])
+      .gte('completed_at', new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString())
+      .order('completed_at', { ascending: false })
+      .limit(200);
+    if (error) return reply({ content: '❌ Unable to read your matches.' });
+    const own = new RegExp(`\\b${message.author.id}\\b`);
+    matchId = data?.find((m) => own.test(`${m.team1_ids} ${m.team2_ids}`))?.id;
+  }
+  if (!matchId) return reply({ content: 'No finished match in the last 24 h. You can also use `!report <match>`.' });
+  return reply({
+    content: `Match #${matchId}: click to report a player. You need proof.`,
+    components: ascensionUi.cancelledPrompt(matchId).components
+  });
 }
 
 // !brawler <match> <nom> [@joueur] : corrige un brawler mal lu et recalcule les notes (aucun effet sur les AP)
