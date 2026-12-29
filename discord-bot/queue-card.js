@@ -105,4 +105,8 @@ setTimeout(() => {
     .catch((err) => console.error('[QueueCard] préparation impossible :', err.message));
 }, 30_000).unref();
 
-module.exports = { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard };
+const renderBanner = () => memoRender('banner', () => timed('bannière rendue', { banner: true }));
+// match = { matchId, map, mode, provisional, results: [{ name, brawler, rating, kills, deaths, team, won }] }
+const renderResultsCard = (match) => timed('résultats rendus', match);
+
+module.exports = { renderBanner, renderResultsCard, renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard };

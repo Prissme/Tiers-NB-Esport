@@ -372,6 +372,58 @@ def profile_scene(data):
     flourish(d, W / 2, 728, PALE)
     return fg, head, mask
 
+def portrait(name):
+    key = lambda v: re.sub(r'[^a-z0-9]', '', re.sub(r'^(BS_)?(Portrait_)?|\.png$| \(\d+\)', '', v, flags=re.I).lower())
+    wanted = {'ruffs': 'ruff', 'nova': 'starrnova'}.get(key(str(name)), key(str(name)))
+    for file in sorted(glob.glob(os.path.join(HERE, 'assets', '*.png'))):
+        if key(os.path.basename(file)) == wanted:
+            return Image.open(file).convert('RGBA')
+    return None
+
+def results(data, out):
+    im = cached('sky', sky).crop((0, 0, W, H)).convert('RGBA')
+    im.alpha_composite(Image.new('RGBA', im.size, (24, 8, 16, 120)))
+    d = ImageDraw.Draw(im)
+    spaced(d, W / 2, 62, f"MATCH #{data.get('matchId', '?')}", serif(52), PALE, 6, stroke_width=3, stroke_fill=NAVY)
+    sub_title = '  •  '.join(str(v).upper() for v in (data.get('mode'), data.get('map')) if v)
+    spaced(d, W / 2, 116, sub_title, serif(26), GOLD, 3, stroke_width=2, stroke_fill=NAVY)
+    players = data['results']
+    best = max(players, key=lambda p: p['rating'])
+    half, width = W // 2, W // 2 - 36
+    for side, (team, label, color) in enumerate(TEAMS):
+        x = 24 + side * (half - 12)
+        group = sorted((p for p in players if p['team'] == team), key=lambda p: -p['rating'])
+        won = any(p['won'] for p in group)
+        spaced(d, x + width / 2, 170, label.replace(' TEAM', '') + ('  -  VICTORY' if won else '  -  DEFEAT'), serif(30), color, 3, stroke_width=2, stroke_fill=NAVY)
+        for i, p in enumerate(group[:3]):
+            y = 204 + i * 170
+            d.rounded_rectangle((x, y, x + width, y + 156), 22, fill=(48, 22, 34), outline=GOLD if p is best else color, width=5 if p is best else 2)
+            art = portrait(p['brawler'])
+            if art:
+                art.thumbnail((132, 132), Image.LANCZOS)
+                im.paste(art, (x + 14 + (132 - art.width) // 2, y + 12 + (132 - art.height) // 2), art)
+            else:
+                d.text((x + 80, y + 78), '?', font=serif(64), fill=PALE, anchor='mm')
+            name, nf = fit(d, short(p.get('name')).lstrip('| ') or 'Player', 34, width - 320, 20)
+            d.text((x + 162, y + 40), name, font=nf, fill=WHITE, anchor='lm')
+            d.text((x + 162, y + 82), str(p['brawler']), font=serif(25), fill=PALE, anchor='lm')
+            kd = lambda v: '?' if v is None else v
+            d.text((x + 162, y + 122), f"K/D  {kd(p.get('kills'))} / {kd(p.get('deaths'))}", font=serif(28), fill=GOLD, anchor='lm')
+            d.text((x + width - 78, y + 68), f"{p['rating']:.1f}", font=font(52), fill=GOLD if p is best else WHITE, anchor='mm')
+            d.text((x + width - 78, y + 118), 'MVP  /10' if p is best else '/ 10', font=serif(22), fill=PALE, anchor='mm')
+    if data.get('provisional'):
+        spaced(d, W / 2, 734, 'PROVISIONAL RATINGS', serif(18), PALE, 3)
+    im.convert('RGB').save(out, 'PNG', compress_level=3)
+
+def banner(out):
+    # ciel et titre de !queue, sans les cartes de la file
+    im = cached('sky', sky).copy()
+    im.alpha_composite(cached('rays', rays))
+    for width, seed, x, y in ((300, 2, 20, 120), (232, 8, 940, 84)):
+        im.alpha_composite(island(width, seed), (x, y))
+    im.alpha_composite(title()[0])
+    im.crop((0, 0, W, 400)).convert('RGB').save(out, 'PNG', compress_level=3)
+
 def cached(name, build):
     # les décors fixes sont calculés une fois puis relus (refaits si ce fichier change)
     path = os.path.join(tempfile.gettempdir(), f'ath-{name}-{int(os.path.getmtime(__file__))}.png')
@@ -384,6 +436,10 @@ def cached(name, build):
         return image
 
 def render(data, out):
+    if data.get('banner'):
+        return banner(out)
+    if data.get('results'):
+        return results(data, out)
     still = data.get('still', False)  # aperçu immédiat : une seule image
     base, beams = cached('sky', sky), cached('rays', rays)
     near = cached('clouds', lambda: cloud_sea(9, 690, 96, (70, 32, 44), (214, 122, 86), 7))

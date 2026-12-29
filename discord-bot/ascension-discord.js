@@ -7,24 +7,35 @@ const {
 } = require('discord.js');
 const { RULES, pickCaptains, PICK_ORDER } = require('./ascension');
 const { idList } = require('./anti-wintrade');
+const { renderBanner } = require('./queue-card');
+
+// Présence et draft tiennent dans un seul message : texte dans l'embed, bannière en dessous
+const lobbyEmbed = (title, lines, hasBanner) => ({
+  color: 0xf5a623, title, description: lines.join('\n'), ...(hasBanner ? { image: { url: 'attachment://lobby.png' } } : {})
+});
 
 // Confirmation de présence : 6 joueurs, 1 minute. Renvoie ceux qui n'ont pas répondu.
 async function runReadyCheck(channel, players) {
   const ready = new Set();
   const deadline = Math.floor((Date.now() + RULES.readyMs) / 1000);
   const mentions = players.map((p) => `<@${p.discordId}>`).join(' ');
+  let banner = false;
   const view = (status) => ({
-    content: [
-      '**Ascension To Heaven: match found**',
-      mentions,
+    content: mentions,
+    embeds: [lobbyEmbed('Match found', [
       status || `Confirm you're here <t:${deadline}:R>. No answer = match cancelled and ${RULES.honorNoShow} Honor.`,
       players.map((p) => `${ready.has(p.discordId) ? '✅' : '⏳'} ${p.displayName}`).join('\n')
-    ].join('\n'),
+    ], banner)],
     components: status ? [] : [new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId('ascready').setLabel("I'm ready").setStyle(ButtonStyle.Success))]
   });
 
   const message = await channel.send(view());
+  // Ajoutée sans bloquer le bouton « I'm ready »
+  const attached = renderBanner().then((image) => {
+    banner = true;
+    return message.edit({ embeds: view().embeds, files: [{ attachment: image, name: 'lobby.png' }] });
+  }).catch((err) => console.error('[ATH] bannière :', err.message));
   await new Promise((resolve) => {
     const collector = message.createMessageComponentCollector({ componentType: ComponentType.Button, time: RULES.readyMs });
     collector.on('collect', async (i) => {
@@ -43,12 +54,13 @@ async function runReadyCheck(channel, players) {
   const status = missing.length
     ? `❌ Match cancelled. Did not confirm: ${missing.map((p) => p.displayName).join(', ')} (${RULES.honorNoShow} Honor).`
     : '✅ Everyone is ready.';
+  await attached;
   await message.edit(view(status)).catch(() => null);
-  return { missing, confirmed: players.filter((p) => ready.has(p.discordId)) };
+  return { message, banner, missing, confirmed: players.filter((p) => ready.has(p.discordId)) };
 }
 
 // Draft 1-2-1 dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
-async function runDraft(channel, players) {
+async function runDraft(channel, players, lobby = {}) {
   const { best, first, pool } = pickCaptains(players);
   const teams = { blue: [best], red: [first] };
   const captains = { blue: best, red: first };
@@ -57,12 +69,11 @@ async function runDraft(channel, players) {
   const view = (side) => {
     const line = (color) => teams[color].map((p) => `<@${p.discordId}>`).join(', ');
     return {
-      content: [
-        '**Ascension To Heaven Draft**',
+      embeds: [lobbyEmbed('Draft', [
         `🔵 ${line('blue')}`,
         `🔴 ${line('red')}`,
         side ? `👑 <@${captains[side].discordId}>, your pick (30 s)` : '✅ Teams are ready'
-      ].join('\n'),
+      ], lobby.banner)],
       components: side
         ? [new ActionRowBuilder().addComponents(...remaining.map((p) => new ButtonBuilder()
             .setCustomId(`ascdraft:${p.discordId}`)
@@ -72,7 +83,8 @@ async function runDraft(channel, players) {
     };
   };
 
-  const message = await channel.send(view(PICK_ORDER[0]));
+  const message = lobby.message || await channel.send(view(PICK_ORDER[0]));
+  if (lobby.message) await message.edit(view(PICK_ORDER[0]));
 
   for (const side of PICK_ORDER) {
     let chosen = remaining[0];

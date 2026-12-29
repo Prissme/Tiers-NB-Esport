@@ -446,7 +446,7 @@ const QUEUE_CONFIGS = [{ maxEloDifference: null }];
 const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
-const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard } = require('./queue-card');
+const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard, renderResultsCard } = require('./queue-card');
 const { renderRanksPathPng } = require('./ranks-path');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
@@ -1345,7 +1345,7 @@ async function processSinglePLQueue(queueIndex, sourceLabel = 'main') {
         await handleNoShow(guild.id, queue, check);
         continue;
       }
-      const teams = await ascensionUi.runDraft(draftChannel, participants);
+      const teams = await ascensionUi.runDraft(draftChannel, participants, check);
       const state = await startMatch(participants, draftChannel, true, teams);
       await removePlayersFromRuntimePlQueue(guild.id, participantsIds);
       if (state?.messageId) {
@@ -11818,7 +11818,24 @@ async function publishMatchRatings(state, screen, assigned, winner) {
   const lines = ranked.map((p, i) =>
     `${i === 0 ? '🏅' : '▫️'} **${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler}) ${p.kills ?? '?'}/${p.deaths ?? '?'}`);
   const note = rated[0].provisional ? '\n_Provisional ratings: still learning this game mode._' : '';
-  await channel.send({ content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } });
+  const text = { content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } };
+  try {
+    const profiles = await performanceStores.playerStore.getPlayersByDiscordIds(ranked.map((p) => p.discordId), { forceRefresh: false });
+    const results = await Promise.all(ranked.map(async (p) => ({
+      name: (await buildCardPlayer(channel.guild, p.discordId, profiles)).name,
+      brawler: p.brawler, rating: p.rating, kills: p.kills ?? null, deaths: p.deaths ?? null,
+      team: sideOf.get(p.discordId), won: sideOf.get(p.discordId) === winner
+    })));
+    const image = await renderResultsCard({
+      matchId: state.matchId, mode: state.primaryMap?.mode || screen.gameMode, map: state.primaryMap?.map || screen.mapName,
+      provisional: rated[0].provisional, results
+    });
+    await channel.send({ files: [{ attachment: image, name: 'results.png' }] });
+  } catch (err) {
+    // L'image ne doit jamais faire disparaître les notes
+    errorLog('Results card failed:', err?.message || err);
+    await channel.send(text);
+  }
 }
 
 // Fin du délai de contestation sans opposition
