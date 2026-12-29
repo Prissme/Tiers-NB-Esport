@@ -447,6 +447,7 @@ const QUEUE_COUNT = QUEUE_CONFIGS.length;
 const matchQueues = Array.from({ length: QUEUE_COUNT }, () => []);
 const queueEntries = new Map();
 const { renderQueueCard, renderQueueStill, cachedQueueCard, renderMatchCard, renderProfileCard, renderResultsCard } = require('./queue-card');
+const athPortraits = require('./ath-portraits');
 const { renderRanksPathPng } = require('./ranks-path');
 const ascension = require('./ascension');
 const ascensionUi = require('./ascension-discord');
@@ -9436,7 +9437,7 @@ function computePlRatings(state, outcome) {
       const oldAp = normalizeRating(player.soloElo);
       const honor = player.honor ?? ascension.RULES.honorStart;
 
-      // Honneur : +1 pour avoir joué
+      // Honneur : rien pour jouer (le MVP et les couronnes le donnent)
       const honorDelta = ascension.RULES.honorPlayed;
 
       const wanted = Math.max(0, oldAp + ascension.apDelta(oldAp, mu, won));
@@ -9702,6 +9703,7 @@ const handleDodgeReview = createDodgeReview({
 async function handleInteraction(interaction) {
   if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
   if (await resultContest.handleInteraction(interaction)) return;
+  if (await athPortraits.handleInteraction(interaction, { supabase, isStaff: hasPLAdminAccess, correct: correctBrawler })) return;
   if (await handleDodgeReview(interaction)) return;
   if ((interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) && await ascensionUi.handleCrown(interaction, supabase, {
     onHonorChange: (id) => id && runInBackground('Honor change', () => applyHonorChange(id)),
@@ -11770,6 +11772,8 @@ async function handleScreenshot(message, state) {
     step('verification');
     const profiles = await performanceStores.playerStore.getPlayersByDiscordIds([...state.participants], { forceRefresh: true });
     const gameNames = new Map([...state.participants].map((id) => [id, profiles.get(id)?.game_name]));
+    // Gardée en mémoire pour découper les portraits (jamais sérialisée)
+    Object.defineProperty(screen, 'image', { value: buffer });
     const { winner, problems, assigned } = verifyScreen(screen, state.teams, gameNames, state.primaryMap?.map);
     if (!winner) {
       return await thinking.edit({
@@ -11818,7 +11822,9 @@ async function publishMatchRatings(state, screen, assigned, winner) {
   const lines = ranked.map((p, i) =>
     `${i === 0 ? '🏅' : '▫️'} **${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler}) ${p.kills ?? '?'}/${p.deaths ?? '?'}`);
   const note = rated[0].provisional ? '\n_Provisional ratings: still learning this game mode._' : '';
-  const text = { content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } };
+  const components = await athPortraits.save(supabase, state.matchId, screen.image, screen.portraitBoxes, players)
+    .catch((err) => { errorLog('Portraits not saved:', err?.message || err); return []; });
+  const text = { components, content: `**Match #${state.matchId} performance**\n${lines.join('\n')}${note}`, allowedMentions: { parse: [] } };
   try {
     const profiles = await performanceStores.playerStore.getPlayersByDiscordIds(ranked.map((p) => p.discordId), { forceRefresh: false });
     const results = await Promise.all(ranked.map(async (p) => ({
@@ -11830,12 +11836,19 @@ async function publishMatchRatings(state, screen, assigned, winner) {
       matchId: state.matchId, mode: state.primaryMap?.mode || screen.gameMode, map: state.primaryMap?.map || screen.mapName,
       provisional: rated[0].provisional, results
     });
-    await channel.send({ files: [{ attachment: image, name: 'results.png' }] });
+    await channel.send({ files: [{ attachment: image, name: 'results.png' }], components });
   } catch (err) {
     // L'image ne doit jamais faire disparaître les notes
     errorLog('Results card failed:', err?.message || err);
     await channel.send(text);
   }
+
+  // Le MVP (meilleure note du match) gagne de l'Honneur
+  const mvp = ranked[0].discordId;
+  const { error } = await supabase.rpc('adjust_honor', { p_discord_id: mvp, p_delta: ascension.RULES.mvpHonor });
+  if (error) return errorLog('MVP Honor failed:', error.message);
+  await applyHonorChange(mvp);
+  await channel.send({ content: `🏅 <@${mvp}>: +${ascension.RULES.mvpHonor} Honor (MVP)`, allowedMentions: { parse: [] } });
 }
 
 // Fin du délai de contestation sans opposition
@@ -11931,11 +11944,18 @@ async function handleBrawlerFixCommand(message, args) {
   const target = message.mentions.users.first()?.id || message.author.id;
   if (target !== message.author.id && !hasPLAdminAccess(message)) return reply('Only the staff can fix another player.');
 
+  return reply(await correctBrawler(matchId, target, brawler, message.author.id));
+}
+
+// Corrige un brawler, recalcule les notes du match et garde le portrait comme exemple validé
+async function correctBrawler(matchId, target, name, byId) {
+  const brawler = require('./draft').resolveBrawler(name);
+  if (!brawler) return `❌ Unknown brawler: ${String(name).slice(0, 30)}`;
   const { data: rows, error } = await supabase.from('ath_match_stats')
     .select('discord_id::text,mode,map,brawler,won,star_player,kills,deaths,damage,damage_taken,healing,objective')
     .eq('match_id', matchId);
-  if (error) return reply('❌ Unable to read this match.');
-  if (!rows?.some((r) => r.discord_id === target)) return reply('No stats for this player in this match.');
+  if (error) return ('❌ Unable to read this match.');
+  if (!rows?.some((r) => r.discord_id === target)) return ('No stats for this player in this match.');
 
   try {
     const rated = await athRating.recordMatch(supabase, {
@@ -11950,10 +11970,11 @@ async function handleBrawlerFixCommand(message, args) {
     });
     const lines = [...rated].sort((a, b) => b.rating - a.rating)
       .map((p) => `**${p.rating.toFixed(1)}** <@${p.discordId}> (${p.brawler})`);
-    return reply(`✅ Match #${matchId} updated\n${lines.join('\n')}`);
+    await supabase.from('ath_portraits').update({ brawler, verified_by: byId }).eq('match_id', matchId).eq('discord_id', target);
+    return (`✅ Match #${matchId} updated\n${lines.join('\n')}`);
   } catch (err) {
     errorLog('Brawler fix failed:', err?.message || err);
-    return reply('❌ Unable to save the correction.');
+    return ('❌ Unable to save the correction.');
   }
 }
 

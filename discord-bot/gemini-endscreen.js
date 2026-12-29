@@ -83,6 +83,7 @@ Identifie UNIQUEMENT le personnage illustré en haut de chaque colonne, de gauch
 Pour chaque colonne, commence par décrire ce que tu vois (silhouette, visage, coiffure ou casque, arme, couleurs),
 puis donne le nom. Le personnage peut porter un skin qui change ses couleurs : fie-toi d'abord à la silhouette,
 au visage et à l'arme. Ne confonds pas avec l'icône barrée sous la colonne (brawler banni).
+Donne aussi box : le cadre [ymin, xmin, ymax, xmax], sur une échelle de 0 à 1000, du personnage seul.
 Ne devine pas d'après le pseudo. En cas de doute réel, réponds "Inconnu".`;
 
 const BRAWLER_SCHEMA = {
@@ -94,10 +95,11 @@ const BRAWLER_SCHEMA = {
         type: 'object',
         properties: {
           description: { type: 'string' },
-          brawler: { type: 'string', enum: [...require('./draft').ALL, 'Inconnu'] }
+          brawler: { type: 'string', enum: [...require('./draft').ALL, 'Inconnu'] },
+          box: { type: 'array', items: { type: 'integer' } }
         },
-        required: ['description', 'brawler'],
-        propertyOrdering: ['description', 'brawler']
+        required: ['description', 'brawler', 'box'],
+        propertyOrdering: ['description', 'brawler', 'box']
       }
     }
   },
@@ -173,12 +175,34 @@ async function analyzeEndScreen(imageBuffer, mimeType = 'image/png', model = GEM
   ]);
 
   // Les colonnes sont dans le même ordre (gauche à droite) des deux côtés
-  if (portraits?.columns?.length === 6 && parsed.players?.length === 6) {
-    parsed.players.forEach((player, i) => { player.brawler = portraits.columns[i].brawler; });
+  const apply = (reading) => {
+    if (reading?.columns?.length === 6 && parsed.players?.length === 6) {
+      parsed.players.forEach((player, i) => { player.brawler = reading.columns[i].brawler; });
+      parsed.portraitBoxes = reading.columns.map((c) => c.box);
+    }
+  };
+  apply(portraits);
+
+  // Deux fois le même brawler dans une équipe : erreur de lecture, on relit une fois
+  if (duplicates(parsed.players).length) {
+    const names = duplicates(parsed.players).map((p) => p.brawler);
+    const again = `\nUne première lecture a donné deux fois ${[...new Set(names)].join(', ')} dans la même équipe, ce qui est impossible. Au moins une des deux est fausse : compare ces colonnes attentivement.`;
+    apply(await callGemini(BRAWLER_MODEL, BRAWLER_PROMPT + again, image, BRAWLER_SCHEMA).catch((err) => {
+      console.warn('Relecture des brawlers impossible :', err.message);
+      return null;
+    }));
+    // Toujours en double : « Inconnu » plutôt qu'une note calculée sur un faux brawler
+    duplicates(parsed.players).forEach((p) => { p.brawler = 'Inconnu'; });
   }
 
   parsed.warnings = checkStats(parsed);
   return parsed;
+}
+
+// Joueurs qui partagent leur brawler avec un coéquipier
+function duplicates(players = []) {
+  return players.filter((p) => p.brawler && p.brawler !== 'Inconnu'
+    && players.some((q) => q !== p && q.team === p.team && q.brawler === p.brawler));
 }
 
 // Contrôles de cohérence : repère les lectures à vérifier à la main.

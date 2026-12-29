@@ -3,7 +3,7 @@
 
 const RULES = {
   honorStart: 100, honorMax: 200,
-  honorPlayed: 0, honorDodge: -20,
+  honorPlayed: 0, mvpHonor: 2, honorDodge: -20,
   honorNoShow: -10, noShowLockMin: 15, readyMs: 60_000,
   captainMinHonor: 80,
   dodgeApPenalty: 20,
