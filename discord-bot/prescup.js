@@ -165,6 +165,8 @@ async function postMaps(cfg) {
 // Un tick par minute. Chaque étape ne part qu'une fois par tournoi :
 //   S-4h : bracket + ping, S-2h : maps + ping.
 async function tick() {
+  // PRESCUP_AUTO=off : ni annonce, ni check-in, ni maps automatiques (le panneau /tournoi reste utilisable)
+  if (String(process.env.PRESCUP_AUTO || '').toLowerCase() === 'off') return;
   const now = new Date();
   for (const cfg of await listConfigs()) {
     if (sandbox.isSandbox(cfg.guild_id)) continue; // serveur de test : boutons uniquement
