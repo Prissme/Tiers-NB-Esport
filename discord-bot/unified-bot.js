@@ -4145,7 +4145,7 @@ function hasPLAdminAccess(source) {
 
 // ── Système PL (rôles de rang automatiques + commandes PL), activable via /disablepl et /enablepl ──
 const PL_SYSTEM_SETTING_KEY = 'pl_system_enabled';
-const PL_DISABLED_COMMANDS = new Set(['profile', 'ranks', 'lb', 'leaderboard', 'aplb', 'honorlb']);
+const PL_DISABLED_COMMANDS = new Set(['profile', 'stats', 'ranks', 'lb', 'leaderboard', 'aplb', 'honorlb']);
 let plRolesEnabled = true;
 
 async function loadPlSystemSetting() {
@@ -6101,10 +6101,8 @@ async function handleProfileCommand(message) {
     const next = getNextEloRank(rankInfo);
     const floor = Math.max(0, rankInfo.min);
     // describeStreak renvoie du Markdown et des emojis, illisibles dans une image
-    // Séries de défaites jamais affichées ; le record reste après une défaite
-    const winStreak = player.win_streak || 0;
-    const bestStreak = Math.max(player.best_win_streak || 0, winStreak);
-    const streak = bestStreak ? `${winStreak} (best ${bestStreak})` : '-';
+    // Série de victoires en cours (le record est dans !stats), défaites jamais affichées
+    const streak = player.win_streak ? `${player.win_streak}` : '-';
     const goal = ascension.nextGoal(ap, player.honor ?? ascension.RULES.honorStart, next, player.honor_gate);
     const base = await buildCardPlayer(message.guild, targetId, new Map([[targetId, player]]));
     const profile = {
@@ -6131,6 +6129,72 @@ async function handleProfileCommand(message) {
   }
 }
 
+
+// Cumul des stats de tous les matchs notés d'un joueur (pagination : Supabase limite à 1000 lignes)
+async function fetchCareerStats(discordId) {
+  const PAGE = 1000;
+  const totals = { matches: 0, perfect: 0, kills: 0, deaths: 0 };
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase.from('ath_match_stats')
+      .select('kills,deaths,rating')
+      .eq('discord_id', discordId)
+      .order('match_id')
+      .range(from, from + PAGE - 1);
+    if (error) throw new Error(error.message);
+    for (const row of data || []) {
+      totals.matches += 1;
+      if (Number(row.rating) >= 10) totals.perfect += 1;
+      totals.kills += Number(row.kills) || 0;
+      totals.deaths += Number(row.deaths) || 0;
+    }
+    if (!data || data.length < PAGE) return totals;
+  }
+}
+
+// !stats [@joueur] : stats de carrière, séparées de !profile pour ne pas le surcharger
+async function handleStatsCommand(message) {
+  const targetUser = message.mentions.users.first() || message.author;
+
+  try {
+    const [totals, { data: player, error }] = await Promise.all([
+      fetchCareerStats(targetUser.id),
+      supabase.from('players').select('solo_elo,peak_ap,win_streak,best_win_streak').eq('discord_id', targetUser.id).maybeSingle()
+    ]);
+    // Le reste s'affiche même si la fiche joueur est illisible (ex. migration pas encore passée)
+    if (error) warn('Unable to read player peaks:', error.message || error);
+    else if (!player) {
+      await message.reply({
+        content: localizeText({ fr: 'Aucun profil AP trouvé pour ce joueur.', en: 'No AP profile found for this player.' }),
+        allowedMentions: { repliedUser: false }
+      });
+      return;
+    }
+
+    const peak = player?.peak_ap != null ? `${Math.round(Number(player.peak_ap))} AP` : '-';
+    const peakStreak = player ? Math.max(player.best_win_streak || 0, player.win_streak || 0) : '-';
+    const embed = new EmbedBuilder()
+      .setColor(0x2563eb)
+      .setTitle(`📊 Stats — ${targetUser.displayName || targetUser.username}`)
+      .setThumbnail(targetUser.displayAvatarURL({ extension: 'png', size: 256 }))
+      .addFields(
+        { name: localizeText({ fr: '🌟 Notes 10/10', en: '🌟 10/10 ratings' }), value: `${totals.perfect}`, inline: true },
+        { name: '📈 Peak AP', value: peak, inline: true },
+        { name: '🔥 Peak winstreak', value: `${peakStreak}`, inline: true },
+        { name: localizeText({ fr: '⚔️ Kills', en: '⚔️ Kills' }), value: `${totals.kills}`, inline: true },
+        { name: localizeText({ fr: '💀 Morts', en: '💀 Deaths' }), value: `${totals.deaths}`, inline: true },
+        { name: '\u200b', value: '\u200b', inline: true }
+      )
+      .setFooter({ text: localizeText({ fr: 'Sur {count} match(s) avec stats enregistrées', en: 'Over {count} match(es) with recorded stats' }, { count: totals.matches }) });
+
+    await message.reply({ embeds: [embed], allowedMentions: { repliedUser: false } });
+  } catch (err) {
+    errorLog('Stats command failed:', err?.message || err);
+    await message.reply({
+      content: localizeText({ fr: 'Impossible de charger les stats pour le moment.', en: 'Unable to load stats right now.' }),
+      allowedMentions: { repliedUser: false }
+    });
+  }
+}
 
 async function handleRanksCommand(message) {
   const targetId = message.author.id;
@@ -10068,6 +10132,7 @@ async function handleInteraction(interaction) {
                 '`!honorlb` — Honor leaderboard',
                 '`!queue` / `!file` — View queue status',
                 '`!profile [@player]` — View a player profile',
+                '`!stats [@player]` — 10/10 ratings, kills, deaths, peak AP and peak winstreak',
                 '`!ranks` — View ranks',
                 '`!maps` — View maps',
                 'After a match, post the end screen with stats in the match thread',
@@ -11652,6 +11717,9 @@ async function handleMessage(message) {
         break;
       case 'profile':
         await handleProfileCommand(message);
+        break;
+      case 'stats':
+        await handleStatsCommand(message);
         break;
       case 'ranks':
         await handleRanksCommand(message, args);
