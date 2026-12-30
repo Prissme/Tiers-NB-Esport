@@ -43,11 +43,14 @@ async function crop(image, boxes) {
 
 // players = [{ discordId, brawler }] dans l'ordre des colonnes. Renvoie les boutons, ou [] si rien n'est enregistré.
 async function save(supabase, matchId, image, boxes, players) {
-  if (!image || boxes?.length !== players.length) return [];
-  const crops = await crop(image, boxes);
-  const rows = players.map((p, i) => ({ match_id: matchId, discord_id: p.discordId, brawler: p.brawler, image_base64: crops[i] }))
-    .filter((r) => r.image_base64);
-  if (!rows.length) return [];
+  // Le découpage est facultatif : sans lui, les boutons restent et on note pourquoi
+  let crops = [];
+  if (image && boxes?.length === players.length) {
+    crops = await crop(image, boxes).catch((err) => { console.warn(`[portraits] match #${matchId}: découpe impossible :`, err.message); return []; });
+  } else {
+    console.warn(`[portraits] match #${matchId}: pas de découpe (image ${image ? 'ok' : 'absente'}, ${boxes?.length || 0} cadres)`);
+  }
+  const rows = players.map((p, i) => ({ match_id: matchId, discord_id: p.discordId, brawler: p.brawler, image_base64: crops[i] || null }));
   const { error } = await supabase.from('ath_portraits').upsert(rows, { onConflict: 'match_id,discord_id' });
   if (error) throw error;
   return [new ActionRowBuilder().addComponents(
