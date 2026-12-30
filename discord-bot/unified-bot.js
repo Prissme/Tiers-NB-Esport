@@ -2982,6 +2982,7 @@ async function handleAdminSlashCommand(interaction) {
       'setls',
       'banpl',
       'unbanpl',
+      'addhonor',
       'simulatematch',
       'clearqueue',
       'cancelmatch',
@@ -3336,6 +3337,31 @@ async function handleAdminSlashCommand(interaction) {
       flags: MessageFlags.Ephemeral
     });
 
+    return true;
+  }
+
+  if (command === 'addhonor') {
+    const reply = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    if (!hasPLAdminAccess(interaction)) {
+      await reply('Staff only.');
+      return true;
+    }
+    const target = interaction.options.getUser('player', true);
+    const { data: player, error } = await supabase.from('players').select('honor').eq('discord_id', target.id).maybeSingle();
+    if (error || !player) {
+      await reply('❌ Player not found.');
+      return true;
+    }
+    const before = player.honor ?? ascension.RULES.honorStart;
+    const after = Math.max(0, Math.min(ascension.RULES.honorMax, before + interaction.options.getInteger('amount', true)));
+    const res = await supabase.rpc('adjust_honor', { p_discord_id: target.id, p_delta: after - before });
+    if (res.error) {
+      errorLog('addhonor failed:', res.error.message);
+      await reply('❌ Unable to update Honor.');
+      return true;
+    }
+    await applyHonorChange(target.id);
+    await reply(`✅ <@${target.id}>: Honor ${before} → ${after}`);
     return true;
   }
 
