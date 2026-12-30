@@ -178,13 +178,13 @@ const GAME_MODES = [
     key: 'brawlball',
     label: 'Brawlball',
     emoji: '<:Brawlball:1436473735573143562>',
-    maps: ['Triple dribble', 'Sneaky Fields', 'Pinball Dreams', 'Center Stage']
+    maps: ['Triple dribble', 'Sneaky Fields', 'Pinball Dreams', 'Center Stage', 'Backyard Bowl']
   },
   {
     key: 'bounty',
     label: 'Bounty',
     emoji: '<:Bounty:1436473727519948962>',
-    maps: ['Shooting Star', 'Hideout', 'Dry Season', 'Layer Cake']
+    maps: ['Shooting Star', 'Hideout', 'Dry Season', 'Layer Cake', 'Snake Prairie']
   },
   {
     key: 'heist',
@@ -7050,18 +7050,18 @@ async function handleMapsCommand(message) {
     '🗺️ **Rotation des maps disponibles**',
     '',
     '<:GemGrab:1436473738765008976> **Razzia de gemmes** : Mine hard-rock, Tunnel de mine, Bruissements',
-    '<:Brawlball:1436473735573143562> **Brawlball** : Tir au buts, Super plage, Triple Dribble',
+    '<:Brawlball:1436473735573143562> **Brawlball** : Tir au buts, Super plage, Triple Dribble, Backyard Bowl',
     "<:KnockOut:1436473703083937914> **Hors-jeu** : Rocher de la belle, Ravin du bras d'or, À découvert",
     "<:Heist:1436473730812481546> **Braquage** : C'est chaud patate, Arrêt au stand, Zone sécurisée",
     '<:HotZone:1436473698491175137> **Zone réservée** : Duel de scarabées, Cercle de feu, Stratégies parallèles',
-    '<:Bounty:1436473727519948962> **Prime** : Cachette secrète, Étoile filante, Mille-feuille'
+    '<:Bounty:1436473727519948962> **Prime** : Cachette secrète, Étoile filante, Mille-feuille, Snake Prairie'
   ];
 
   const englishLines = [
     '🗺️ **Available map rotation**',
     '',
     '<:GemGrab:1436473738765008976> **Gem Grab**: Hard Rock Mine, Minecart Madness, Crystal Arcade',
-    '<:Brawlball:1436473735573143562> **Brawl Ball**: Super Stadium, Sneaky Fields, Triple Dribble',
+    '<:Brawlball:1436473735573143562> **Brawl Ball**: Super Stadium, Sneaky Fields, Triple Dribble, Backyard Bowl',
     "<:KnockOut:1436473703083937914> **Knockout**: Belle's Rock, Goldarm Gulch, Out in the Open",
     '<:Heist:1436473730812481546> **Heist**: Hot Potato, Pit Stop, Safe Zone',
     '<:HotZone:1436473698491175137> **Hot Zone**: Dueling Beetles, Ring of Fire, Parallel Plays',
