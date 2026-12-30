@@ -373,7 +373,7 @@ def profile_scene(data):
     return fg, head, mask
 
 def portrait(name):
-    key = lambda v: re.sub(r'[^a-z0-9]', '', re.sub(r'^(BS_)?(Portrait_)?|\.png$| \(\d+\)', '', v, flags=re.I).lower())
+    key = lambda v: re.sub(r'[^a-z0-9]', '', re.sub(r'^(bs_)?(portrait_)?|(_export.*?)?\.png$| \(\d+\)', '', v.lower()))
     wanted = {'ruffs': 'ruff', 'nova': 'starrnova'}.get(key(str(name)), key(str(name)))
     for file in sorted(glob.glob(os.path.join(HERE, 'assets', '*.png'))):
         if key(os.path.basename(file)) == wanted:
