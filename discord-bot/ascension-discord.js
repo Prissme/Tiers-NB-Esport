@@ -59,7 +59,7 @@ async function runReadyCheck(channel, players) {
   return { message, banner, missing, confirmed: players.filter((p) => ready.has(p.discordId)) };
 }
 
-// Draft 1-2-1 dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
+// Draft alternée dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
 async function runDraft(channel, players, lobby = {}) {
   const { best, first, pool } = pickCaptains(players);
   const teams = { blue: [best], red: [first] };
@@ -359,7 +359,7 @@ async function handleCrown(interaction, supabase, hooks) {
     return answer('❌ Unable to save your 👑.');
   }
   // La couronne du match n'est pas consommée : le joueur peut choisir quelqu'un d'autre
-  if (points === -3) return answer('You already gave a 👑 to this player in the last 3 days. Pick someone else.');
+  if (points === -3) return answer('You already gave a 👑 to this player in the last 12 hours. Pick someone else.');
   if (points === -1) return answer('You already gave your 👑 for this match.');
   if (points < 0) return answer('This 👑 cannot be given.');
   if (points > 0) hooks.onHonorChange?.(receiverId);
