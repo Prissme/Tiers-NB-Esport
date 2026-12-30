@@ -178,6 +178,16 @@ function buildAdminSlashCommands({ localizeText, optionType, adminPermission }) 
       ]
     },
     {
+      name: 'addhonor',
+      description: localizeText({ fr: 'Ajouter (ou retirer) de l’Honneur à un joueur', en: 'Add (or remove) Honor to a player' }),
+      dm_permission: false,
+      default_member_permissions: adminPermission,
+      options: [
+        { name: 'player', description: localizeText({ fr: 'Joueur ciblé', en: 'Target player' }), type: optionType.User, required: true },
+        { name: 'amount', description: localizeText({ fr: 'Honneur à ajouter (négatif pour retirer)', en: 'Honor to add (negative to remove)' }), type: optionType.Integer, required: true, min_value: -200, max_value: 200 }
+      ]
+    },
+    {
       name: 'unbanpl',
       description: localizeText({ fr: 'Lever le ban !join d’un joueur', en: 'Lift a player’s !join ban' }),
       dm_permission: false,
