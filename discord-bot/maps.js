@@ -9,7 +9,8 @@ const MODE = {
   heist: '<:heist_icon:1584742806579322952>',
   hot_zone: '<:hot_zone_icon:1584742802791604264>',
   knock_out: '<:knock_out_icon:1584742822995689584>',
-  wipeout: '<:wipeout_icon:1584742818524696608>'
+  wipeout: '<:wipeout_icon:1584742818524696608>',
+  bounty: '<:Bounty:1436473727519948962>'
 };
 
 const SECTIONS = {
@@ -58,8 +59,11 @@ function buildMapsPayload(roleId, imageRef = null, sentAt = new Date()) {
 const FIRST_ROUND = { 32: 0, 16: 1, 8: 2, 4: 3 };
 
 // Mappool des tournois (sans doublons), utilisé aussi par Ascension To Heaven
-const MODE_NAMES = { gem_grab: 'Gem Grab', brawl_ball: 'Brawl Ball', heist: 'Heist', hot_zone: 'Hot Zone', knock_out: 'Knockout', wipeout: 'Wipeout' };
-const MAP_POOL = [...new Map(Object.values(SECTIONS).flatMap((sec) => sec.maps)).entries()]
+const MODE_NAMES = { gem_grab: 'Gem Grab', brawl_ball: 'Brawl Ball', heist: 'Heist', hot_zone: 'Hot Zone', knock_out: 'Knockout', wipeout: 'Wipeout', bounty: 'Bounty' };
+
+// Maps jouables en plus de celles des rounds (absentes des annonces PrissCup)
+const EXTRA_MAPS = [['Goldarm Gulch', 'knock_out'], ['Backyard Bowl', 'brawl_ball'], ['Snake Prairie', 'bounty']];
+const MAP_POOL = [...new Map([...Object.values(SECTIONS).flatMap((sec) => sec.maps), ...EXTRA_MAPS]).entries()]
   .map(([map, mode]) => ({ map, mode: MODE_NAMES[mode], emoji: MODE[mode] }));
 
 module.exports = { MAP_POOL, buildMapsPayload, MAPS_LINES, roundMapsField, FIRST_ROUND };
