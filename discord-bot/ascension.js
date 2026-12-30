@@ -8,7 +8,7 @@ const RULES = {
   captainMinHonor: 80,
   dodgeApPenalty: 20,
   heavenSlots: 5, heavenMinAp: 500,
-  pickMs: 30_000
+  voteMs: 30_000
 };
 
 // Paliers d'AP : on ne franchit pas le palier sans l'Honneur demandé
@@ -79,26 +79,25 @@ function nextGoal(ap, honor, next, unlocked = 0) {
   return `${next.min - ap} AP and ${missing} Honor to ${next.name}`;
 }
 
-// Capitaines : les deux meilleurs niveaux cachés parmi ceux qui ont assez d'Honneur.
-// `first` est le moins fort : il choisit en premier.
-function pickCaptains(players) {
-  const eligible = (p) => (num(p.honor, RULES.honorStart) >= RULES.captainMinHonor ? 1 : 0);
-  const sorted = [...players].sort((a, b) => eligible(b) - eligible(a) || level(b).mu - level(a).mu);
-  const [a, b] = sorted;
-  const [best, first] = level(a).mu >= level(b).mu ? [a, b] : [b, a];
-  const pool = players.filter((p) => p !== a && p !== b).sort((x, y) => level(y).mu - level(x).mu);
-  return { best, first, pool };
+// Toutes les façons de faire deux équipes égales, de la plus équilibrée à la moins équilibrée (niveau caché).
+// Le premier joueur reste en bleu pour ne pas compter deux fois la même composition.
+function balancedSplits(players, count = 3) {
+  const size = Math.floor(players.length / 2);
+  const total = (team) => team.reduce((sum, p) => sum + level(p).mu, 0);
+  const splits = [];
+  const build = (blue, from) => {
+    if (blue.length === size) {
+      const red = players.filter((p) => !blue.includes(p));
+      splits.push({ blue, red, gap: Math.abs(total(blue) - total(red)) });
+      return;
+    }
+    for (let i = from; i < players.length; i += 1) build([...blue, players[i]], i + 1);
+  };
+  build([players[0]], 1);
+  return splits.sort((a, b) => a.gap - b.gap).slice(0, count).map(({ blue, red }) => ({ blue, red }));
 }
 
-// Ordre 1-2-1 : le moins fort, deux fois le meilleur, puis le dernier au moins fort
-const PICK_ORDER = ['red', 'blue', 'blue', 'red'];
+// Équipes sans vote (tests et secours) : la composition la plus équilibrée
+const autoDraft = (players) => balancedSplits(players, 1)[0];
 
-// Draft entièrement automatique (tests et secours)
-function autoDraft(players) {
-  const { best, first, pool } = pickCaptains(players);
-  const teams = { blue: [best], red: [first] };
-  pool.forEach((p, i) => teams[PICK_ORDER[i]].push(p));
-  return teams;
-}
-
-module.exports = { RULES, HONOR_GATES, MU, SIGMA, level, targetAp, rateTeams, apDelta, applyGate, nextGoal, pickCaptains, PICK_ORDER, autoDraft };
+module.exports = { RULES, HONOR_GATES, MU, SIGMA, level, targetAp, rateTeams, apDelta, applyGate, nextGoal, balancedSplits, autoDraft };
