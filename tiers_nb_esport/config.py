@@ -48,6 +48,7 @@ MAP_ROTATION: List[Dict[str, Any]] = [
             "Pinball Dreams",
             "Sneaky Fields",
             "Super Stadium",
+            "Backyard Bowl",
         ],
     },
     {
@@ -84,6 +85,7 @@ MAP_ROTATION: List[Dict[str, Any]] = [
             "Shooting Star",
             "Canal Grande",
             "Dry Season",
+            "Snake Prairie",
         ],
     },
     {
