@@ -5,7 +5,7 @@ const {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
   MessageFlags, ComponentType
 } = require('discord.js');
-const { RULES, pickCaptains, PICK_ORDER } = require('./ascension');
+const { RULES, balancedSplits } = require('./ascension');
 const { idList } = require('./anti-wintrade');
 const { renderBanner } = require('./queue-card');
 
@@ -59,57 +59,46 @@ async function runReadyCheck(channel, players) {
   return { message, banner, missing, confirmed: players.filter((p) => ready.has(p.discordId)) };
 }
 
-// Draft alternée dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
+// Vote des équipes dans le salon ; sans réponse en 30 s, le meilleur joueur restant est pris
+// Vote entre les 3 compositions les plus équilibrées. Sans majorité, la plus équilibrée est prise.
 async function runDraft(channel, players, lobby = {}) {
-  const { best, first, pool } = pickCaptains(players);
-  const teams = { blue: [best], red: [first] };
-  const captains = { blue: best, red: first };
-  const remaining = [...pool];
+  const options = balancedSplits(players, 3);
+  const majority = Math.floor(players.length / 2) + 1;
+  const ids = new Set(players.map((p) => p.discordId));
+  const votes = new Map();
+  const count = (i) => [...votes.values()].filter((v) => v === i).length;
+  const line = (team) => team.map((p) => `<@${p.discordId}>`).join(', ');
+  const view = (chosen) => ({
+    embeds: [lobbyEmbed(chosen ? 'Teams are ready' : 'Vote for the teams', chosen
+      ? [`🔵 ${line(chosen.blue)}`, `🔴 ${line(chosen.red)}`]
+      : [
+          ...options.map((o, i) => `**Option ${i + 1}** (${count(i)} vote${count(i) === 1 ? '' : 's'})\n🔵 ${line(o.blue)}\n🔴 ${line(o.red)}`),
+          `${majority} votes needed within ${RULES.voteMs / 1000} s, otherwise option 1 (most balanced).`
+        ], lobby.banner)],
+    components: chosen ? [] : [new ActionRowBuilder().addComponents(...options.map((o, i) => new ButtonBuilder()
+      .setCustomId(`ascteam:${i}`).setLabel(`Option ${i + 1}`).setStyle(ButtonStyle.Primary)))]
+  });
 
-  const view = (side) => {
-    const line = (color) => teams[color].map((p) => `<@${p.discordId}>`).join(', ');
-    return {
-      embeds: [lobbyEmbed('Draft', [
-        `🔵 ${line('blue')}`,
-        `🔴 ${line('red')}`,
-        side ? `👑 <@${captains[side].discordId}>, your pick (30 s)` : '✅ Teams are ready'
-      ], lobby.banner)],
-      components: side
-        ? [new ActionRowBuilder().addComponents(...remaining.map((p) => new ButtonBuilder()
-            .setCustomId(`ascdraft:${p.discordId}`)
-            .setLabel(p.displayName.slice(0, 80))
-            .setStyle(ButtonStyle.Primary)))]
-        : []
-    };
-  };
+  const message = lobby.message || await channel.send(view());
+  if (lobby.message) await message.edit(view());
 
-  const message = lobby.message || await channel.send(view(PICK_ORDER[0]));
-  if (lobby.message) await message.edit(view(PICK_ORDER[0]));
-
-  for (const side of PICK_ORDER) {
-    let chosen = remaining[0];
-    // Le dernier joueur est attribué directement
-    if (remaining.length > 1) {
-      await message.edit(view(side));
-      const click = await message.awaitMessageComponent({
-        componentType: ComponentType.Button,
-        time: RULES.pickMs,
-        filter: (i) => {
-          if (i.user.id === captains[side].discordId) return true;
-          i.reply({ content: "It's not your turn to pick.", flags: MessageFlags.Ephemeral }).catch(() => null);
-          return false;
-        }
-      }).catch(() => null);
-      if (click) {
-        chosen = remaining.find((p) => `ascdraft:${p.discordId}` === click.customId) || chosen;
-        await click.deferUpdate().catch(() => null);
+  await new Promise((resolve) => {
+    const collector = message.createMessageComponentCollector({ componentType: ComponentType.Button, time: RULES.voteMs });
+    collector.on('collect', async (i) => {
+      if (!ids.has(i.user.id)) {
+        await i.reply({ content: 'Only the players of this match can vote.', flags: MessageFlags.Ephemeral }).catch(() => null);
+        return;
       }
-    }
-    teams[side].push(chosen);
-    remaining.splice(remaining.indexOf(chosen), 1);
-  }
+      votes.set(i.user.id, Number(i.customId.split(':')[1]));
+      await i.update(view()).catch(() => null);
+      if (votes.size === players.length || options.some((_, n) => count(n) >= majority)) collector.stop();
+    });
+    collector.on('end', resolve);
+  });
 
-  await message.edit(view(null)).catch(() => null);
+  const winner = options.findIndex((_, n) => count(n) >= majority);
+  const teams = options[Math.max(0, winner)];
+  await message.edit(view(teams)).catch(() => null);
   return teams;
 }
 
