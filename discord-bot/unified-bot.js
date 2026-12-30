@@ -6075,8 +6075,10 @@ async function handleProfileCommand(message) {
     const next = getNextEloRank(rankInfo);
     const floor = Math.max(0, rankInfo.min);
     // describeStreak renvoie du Markdown et des emojis, illisibles dans une image
-    const { win_streak: winStreak = 0, lose_streak: loseStreak = 0 } = player;
-    const streak = winStreak > 0 ? `${winStreak} W` : loseStreak > 0 ? `${loseStreak} L` : '-';
+    // Séries de défaites jamais affichées ; le record reste après une défaite
+    const winStreak = player.win_streak || 0;
+    const bestStreak = Math.max(player.best_win_streak || 0, winStreak);
+    const streak = bestStreak ? `${winStreak} (best ${bestStreak})` : '-';
     const goal = ascension.nextGoal(ap, player.honor ?? ascension.RULES.honorStart, next, player.honor_gate);
     const base = await buildCardPlayer(message.guild, targetId, new Map([[targetId, player]]));
     const profile = {
@@ -9703,7 +9705,7 @@ const handleDodgeReview = createDodgeReview({
 async function handleInteraction(interaction) {
   if (await athRegister.handleInteraction(interaction, { supabase, getOrCreatePlayer, errorLog })) return;
   if (await resultContest.handleInteraction(interaction)) return;
-  if (await athPortraits.handleInteraction(interaction, { supabase, isStaff: hasPLAdminAccess, correct: correctBrawler })) return;
+  if (await athPortraits.handleInteraction(interaction, { supabase, isStaff: hasPLAdminAccess, correct: correctBrawler, redraw: redrawResultsCard })) return;
   if (await handleDodgeReview(interaction)) return;
   if ((interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) && await ascensionUi.handleCrown(interaction, supabase, {
     onHonorChange: (id) => id && runInBackground('Honor change', () => applyHonorChange(id)),
@@ -11806,6 +11808,16 @@ async function handleScreenshot(message, state) {
   }
 }
 
+// Séries de victoires des gagnants (à partir de 3) et records
+async function announceWinStreaks(channel, winnerIds) {
+  const { data, error } = await supabase.from('players')
+    .select('discord_id::text,win_streak,best_win_streak').in('discord_id', winnerIds);
+  if (error) return errorLog('Win streaks unavailable:', error.message);
+  const lines = (data || []).filter((p) => p.win_streak >= 3)
+    .map((p) => `🔥 <@${p.discord_id}>: ${p.win_streak} wins in a row${p.win_streak >= p.best_win_streak ? ' (personal best!)' : ''}`);
+  if (lines.length) await channel.send({ content: lines.join('\n'), allowedMentions: { parse: [] } });
+}
+
 // Stats de la capture : enregistrées puis notées, sans effet sur les AP
 async function publishMatchRatings(state, screen, assigned, winner) {
   const sideOf = new Map(['blue', 'red'].flatMap((side) => state.teams[side].map((p) => [p.discordId, side])));
@@ -11842,6 +11854,8 @@ async function publishMatchRatings(state, screen, assigned, winner) {
     errorLog('Results card failed:', err?.message || err);
     await channel.send(text);
   }
+
+  await announceWinStreaks(channel, state.teams[winner].map((p) => p.discordId));
 
   // Le MVP (meilleure note du match) gagne de l'Honneur
   const mvp = ranked[0].discordId;
@@ -11945,6 +11959,25 @@ async function handleBrawlerFixCommand(message, args) {
   if (target !== message.author.id && !hasPLAdminAccess(message)) return reply('Only the staff can fix another player.');
 
   return reply(await correctBrawler(matchId, target, brawler, message.author.id));
+}
+
+// Remplace l'image d'une carte de résultats après une correction
+async function redrawResultsCard(channel, matchId, messageId) {
+  const [stats, match] = await Promise.all([
+    supabase.from('ath_match_stats').select('discord_id::text,mode,map,brawler,won,kills,deaths,rating').eq('match_id', matchId),
+    supabase.from('matches').select('team1_ids::text,team2_ids::text').eq('id', matchId).single()
+  ]);
+  if (stats.error || match.error) throw new Error((stats.error || match.error).message);
+  const blue = new Set(antiWintrade.idList(match.data.team1_ids).map(String));
+  const profiles = await performanceStores.playerStore.getPlayersByDiscordIds(stats.data.map((r) => r.discord_id), { forceRefresh: false });
+  const results = await Promise.all(stats.data.map(async (r) => ({
+    name: (await buildCardPlayer(channel.guild, r.discord_id, profiles)).name,
+    brawler: r.brawler, rating: Number(r.rating), kills: r.kills, deaths: r.deaths,
+    team: blue.has(r.discord_id) ? 'blue' : 'red', won: r.won
+  })));
+  const image = await renderResultsCard({ matchId, mode: stats.data[0].mode, map: stats.data[0].map, results });
+  const message = await channel.messages.fetch(messageId);
+  await message.edit({ files: [{ attachment: image, name: 'results.png' }], attachments: [] });
 }
 
 // Corrige un brawler, recalcule les notes du match et garde le portrait comme exemple validé
