@@ -18,7 +18,7 @@ const ALL = [
   'Barley', 'Doug', 'Sprout', 'Nani', 'Tick', 'Grom', 'Willow', 'Larry & Lawrie',
   // Ajouts tier list du 26/07
   'Wendy', '8-Bit', 'Nori', 'Kaze', 'Jae-Yong', 'Gigi', 'RT', 'Lola', 'Ollie',
-  'Bonnie', 'Buzz', 'Eve', 'Mandy', 'Jacky', 'Mr. P', 'Bea', 'Chuck', 'Mico'
+  'Bonnie', 'Buzz', 'Eve', 'Mandy', 'Jacky', 'Mr. P', 'Bea', 'Chuck', 'Mico', 'Cosmo', 'Vince'
 ];
 
 // BASE_PRIORITY = priorité par défaut, valable pour toute map sans données spécifiques.
