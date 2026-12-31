@@ -3,7 +3,7 @@
 // /setup tournament : fixe l'heure de début (heure belge) du tournoi quotidien.
 // 4 h avant le début, si le nombre d'équipes validées atteint le max de /registration, le bot
 // tire le bracket et l'annonce. Sinon il attend : l'admin le fait avec /start bracket.
-// Maps à H-2, check-in à H-1.
+// Maps à H-30 min, check-in à H-1.
 
 const { findTournamentPingRole } = require('./roles');
 const { buildMapsPayload } = require('./maps');
@@ -17,7 +17,7 @@ const {
 
 const TIMEZONE = 'Europe/Brussels';
 const ANNOUNCE_BEFORE_MS = 4 * 60 * 60 * 1000;
-const MAPS_BEFORE_MS = 2 * 60 * 60 * 1000;
+const MAPS_BEFORE_MS = 30 * 60 * 1000;
 const CHECKIN_BEFORE_MS = 60 * 60 * 1000;
 const TICK_MS = 60 * 1000;
 const PING_ROLE_NAME = 'tournament ping';
@@ -82,7 +82,7 @@ async function listConfigs() {
 
 // ─── Annonce ────────────────────────────────────────────────────────────────
 
-// Champs de l'embed bracket : maps à H-2, check-in à H-1 (par rapport au début).
+// Champs de l'embed bracket : maps à H-30 min, check-in à H-1 (par rapport au début).
 function scheduleFields(start) {
   const mapsAt = new Date(start.getTime() - MAPS_BEFORE_MS);
   const checkinAt = new Date(start.getTime() - CHECKIN_BEFORE_MS);
@@ -152,8 +152,9 @@ async function postMaps(cfg) {
   if (!role) state.warn(`Prescup: rôle « ${PING_ROLE_NAME} » introuvable, maps sans ping.`);
   const image = await announcementImage(cfg.guild_id);
   const payload = buildMapsPayload(role?.id, image.imageRef, new Date(), await bracketSize(cfg.guild_id));
+  const reminder = `# ⚠️ N'OUBLIE PAS LE CHECK-IN !\n`;
   const msg = await channel.send({
-    content: payload.content || null,
+    content: reminder + (payload.content || ''),
     embeds: payload.embeds,
     files: image.files,
     allowedMentions: { roles: role ? [role.id] : [] }
@@ -163,39 +164,49 @@ async function postMaps(cfg) {
 }
 
 // Un tick par minute. Chaque étape ne part qu'une fois par tournoi :
-//   S-4h : bracket + ping, S-2h : maps + ping.
+//   S-4h : bracket + ping, S-1h : check-in, S-30min : maps + ping.
 async function tick() {
   // PRESCUP_AUTO=off : ni annonce, ni check-in, ni maps automatiques (le panneau /tournoi reste utilisable)
   if (String(process.env.PRESCUP_AUTO || '').toLowerCase() === 'off') return;
   const now = new Date();
   for (const cfg of await listConfigs()) {
     if (sandbox.isSandbox(cfg.guild_id)) continue; // serveur de test : boutons uniquement
-    try {
-      const start = nextBrusselsStart(cfg.start_hour, now);
-      const sameStart = (value) => value && new Date(value).getTime() === start.getTime();
+    const start = nextBrusselsStart(cfg.start_hour, now);
+    const sameStart = (value) => value && new Date(value).getTime() === start.getTime();
+    // Chaque étape a son propre try : une erreur (ex. annonce impossible) ne bloque pas les suivantes.
+    const step = async (name, fn) => {
+      try {
+        await fn();
+      } catch (err) {
+        state.errorLog(`Prescup ${name} failed:`, err?.message || err);
+      }
+    };
 
+    await step('annonce', async () => {
       const announceAt = new Date(start.getTime() - ANNOUNCE_BEFORE_MS);
       if (now >= announceAt && new Date(cfg.setup_at) <= announceAt && !sameStart(cfg.last_announced_start)) {
         await announce(cfg, start);
         const { error } = await state.sb.from('prescup_config').update({ last_announced_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
         if (error) throw error;
       }
+    });
 
-      // H-1 : ouverture du check-in (le bracket est tiré à l'heure du tournoi).
+    // H-1 : ouverture du check-in (le bracket est tiré à l'heure du tournoi).
+    await step('check-in', async () => {
       if (now >= new Date(start.getTime() - CHECKIN_BEFORE_MS)) {
         // require ici : tournament.js charge déjà ce module
         await require('./tournament').prepare(cfg, start);
       }
+    });
 
+    await step('maps', async () => {
       const mapsAt = new Date(start.getTime() - MAPS_BEFORE_MS);
       if (now >= mapsAt && new Date(cfg.setup_at) <= mapsAt && !sameStart(cfg.last_maps_start)) {
         await postMaps(cfg);
         const { error } = await state.sb.from('prescup_config').update({ last_maps_start: start.toISOString() }).eq('guild_id', cfg.guild_id);
         if (error) throw error;
       }
-    } catch (err) {
-      state.errorLog('Prescup tick failed:', err?.message || err);
-    }
+    });
   }
 }
 
